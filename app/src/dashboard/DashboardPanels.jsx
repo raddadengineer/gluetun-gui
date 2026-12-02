@@ -314,7 +314,7 @@ export function PiaMonitoringWidget({ piaMonitoring }) {
 /** @param {{ status: any }} p */
 export function ProxyPortsWidget({ status }) {
   const env = status?.parsedEnv || {};
-  const httpControl = env.HTTP_CONTROL_SERVER || '8000';
+  const httpControl = env.HTTP_CONTROL_SERVER_ADDRESS || env.HTTP_CONTROL_SERVER || ':8000';
   const ss = env.SHADOWSOCKS === 'on';
   const hp = env.HTTPPROXY === 'on';
   return (
@@ -357,13 +357,15 @@ export function DnsFirewallWidget({ status }) {
       </div>
     ) : null
   );
+  const dnsServerVal = env.DNS_SERVER || env.DOT;
   const blocks = [
-    line('DNS address', env.DNS_ADDRESS),
-    line('DNS keep address', env.DNS_KEEP_ADDR),
-    line('DNS over TLS', env.DOT === 'on' || env.DOT === 'true' ? 'enabled' : env.DOT ? String(env.DOT) : ''),
-    line('Firewall', env.FIREWALL),
+    line('DNS server', dnsServerVal === 'on' || dnsServerVal === 'true' ? 'enabled' : dnsServerVal ? String(dnsServerVal) : ''),
+    line('DNS resolver type', env.DNS_UPSTREAM_RESOLVER_TYPE),
+    line('DNS resolvers', env.DNS_UPSTREAM_RESOLVERS),
+    line('Plain DNS', env.DNS_UPSTREAM_PLAIN_ADDRESSES || env.DNS_ADDRESS),
+    line('Firewall', env.FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT || env.FIREWALL),
     line('Outbound subnets', env.FIREWALL_OUTBOUND_SUBNETS),
-    line('VPN input ports', env.VPN_INPUT_PORTS || env.FIREWALL_VPN_INPUT_PORTS),
+    line('VPN input ports', env.FIREWALL_VPN_INPUT_PORTS || env.VPN_INPUT_PORTS),
   ].filter(Boolean);
 
   if (blocks.length === 0) {

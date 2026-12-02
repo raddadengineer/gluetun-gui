@@ -66,13 +66,16 @@ Toggle-style keys use **`on`** / **`off`** unless noted.
 | **`GUI_BACKUP_INTERVAL_HOURS`** | `0` | Hours between scheduled **`DATA_DIR`** backups; **`0`** disables. |
 | **`GUI_BACKUP_RETENTION`** | `10` | Max backup archives to keep (clamped **1–500**). |
 | **`GUI_DIFF_HISTORY_MAX`** | `30` | Max entries in **`config-diff-history.json`** (clamped **5–200**). |
+| **`GLUETUN_CONTROL_SERVER_API_KEY`** | _(unset)_ | 22-char API key used by the GUI to query Gluetun's HTTP control server (`127.0.0.1:8000`). |
 
-### Autostart
+### Autostart & proxy automation
 
 | Key | Default | Purpose |
 | --- | --- | --- |
 | **`GUI_AUTOSTART_GLUETUN`** | `on` (also via container env if unset here) | If the engine is down but `gui-config.env` has a full VPN profile, apply it after GUI start (same pipeline as Save & connect). File value wins when set; otherwise Docker **`GUI_AUTOSTART_GLUETUN`**. |
 | **`GUI_AUTOSTART_DELAY_MS`** | `2500` | Delay before autostart apply (clamped **0–300000**). |
+| **`GUI_AUTO_ENABLE_HTTP_PROXY`** | _(off)_ | When `on`, automatically enables HTTP proxy (`HTTPPROXY=on`) and ensures it is active when Gluetun starts or after container rebuild/repull. |
+| **`GUI_AUTO_ENABLE_SHADOWSOCKS`** | _(off)_ | When `on`, automatically enables Shadowsocks (`SHADOWSOCKS=on`) and ensures it is active when Gluetun starts or after container rebuild/repull. |
 
 ### Background monitor
 
@@ -131,7 +134,7 @@ Everything else stored in **`gui-config.env`** that is not in the GUI/PIA strip 
 
 ## Secrets in exports
 
-Exports and diff views **redact** known secret keys (including **`GUI_PASSWORD`**, **`GUI_NOTIFY_WEBHOOK_SECRET`**, **`PIA_PASSWORD`**, and keys matching password/secret/token patterns such as **`GUI_QBITTORRENT_PASSWORD`**). Treat **`GUI_QBITTORRENT_API_KEY`**, **`GUI_SABNZBD_API_KEY`**, and any full `gui-config.env` backup as **sensitive** regardless.
+Exports and diff views **redact** known secret keys (including **`GUI_PASSWORD`**, **`GUI_NOTIFY_WEBHOOK_SECRET`**, **`PIA_PASSWORD`**, **`GLUETUN_CONTROL_SERVER_API_KEY`**, **`HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE`**, and keys matching password/secret/token patterns such as **`GUI_QBITTORRENT_PASSWORD`**). Treat **`GUI_QBITTORRENT_API_KEY`**, **`GUI_SABNZBD_API_KEY`**, and any full `gui-config.env` backup as **sensitive** regardless.
 
 ## Local development only
 

@@ -61,6 +61,7 @@ build_args=(
   --build-arg "GLUETUN_GUI_GIT_REF=${GIT_REF}"
   --build-arg "GLUETUN_GUI_GIT_COMMITTED_AT=${GIT_COMMITTED_AT}"
   --build-arg "GLUETUN_GUI_BUILD_TIME=${BUILD_TIME}"
+  --build-arg "GLUETUN_GUI_RELEASE=${TAG#v}"
 )
 
 if [[ -n "$PLATFORMS" ]]; then

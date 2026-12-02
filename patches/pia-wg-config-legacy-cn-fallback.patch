@@ -1,53 +1,52 @@
 diff --git a/pia/pia.go b/pia/pia.go
-index 209f398..9a20c70 100644
+index 209f398..798a223 100644
 --- a/pia/pia.go
 +++ b/pia/pia.go
-@@ -40,6 +40,8 @@ type PIAClient struct {
- 	caCert           []byte
- }
+@@ -16,10 +16,11 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/benburkert/dns"
+ 	"github.com/pkg/errors"
+ )
  
 +const altPIATokenURL = "https://www.privateinternetaccess.com/api/client/v2/token"
 +
- type piaServerList struct {
- 	Regions []struct {
- 		ID          string `json:"id"`
-@@ -111,10 +113,22 @@ func (p *PIAClient) GetToken() (string, error) {
- 	// Send request
- 	resp, err := p.executePIARequest(server, url, "")
+ type PIAWgClient interface {
+ 	GetToken() (string, error)
+ 	AddKey(token, publickey string) (AddKeyResult, error)
+@@ -104,14 +105,18 @@ func NewPIAClient(username, password, region string, verbose bool, portForwardin
+ 
+ // GetToken
+ func (p *PIAClient) GetToken() (string, error) {
+-	server := p.getMetadataServerForRegion()
+-
+-	url := fmt.Sprintf("https://%v/authv3/generateToken", server.Cn)
+-
+-	// Send request
+-	resp, err := p.executePIARequest(server, url, "")
++	// Try the public v2 token endpoint first (regional meta servers frequently time out).
++	resp, err := p.executePIATokenRequestAlt(altPIATokenURL)
  	if err != nil {
-+		// Some environments (older Go / strict TLS) may reject certs that rely on legacy Common Name.
-+		// Retry token generation via the alternate endpoint which has proper SANs.
-+		if isLegacyCNTLSError(err) {
-+			if p.verbose {
-+				log.Printf("Token request failed with legacy-CN TLS error; retrying via %s", altPIATokenURL)
-+			}
-+			resp, err = p.executePIATokenRequestAlt(altPIATokenURL)
-+			if err == nil {
-+				goto parseToken
-+			}
+-		return "", errors.Wrap(err, "error executing request")
++		if p.verbose {
++			log.Printf("Public v2 token request failed (%v); falling back to regional metadata server", err)
 +		}
- 		return "", errors.Wrap(err, "error executing request")
++		server := p.getMetadataServerForRegion()
++		url := fmt.Sprintf("https://%v/authv3/generateToken", server.Cn)
++		resp, err = p.executePIARequest(server, url, "")
++		if err != nil {
++			return "", errors.Wrap(err, "error executing request")
++		}
  	}
  
  	// Parse response
-+parseToken:
- 	var tokenResp struct {
- 		Token string `json:"token"`
- 	}
-@@ -131,6 +145,71 @@ func (p *PIAClient) GetToken() (string, error) {
+@@ -131,6 +136,60 @@ func (p *PIAClient) GetToken() (string, error) {
  	return tokenResp.Token, nil
  }
  
-+func isLegacyCNTLSError(err error) bool {
-+	if err == nil {
-+		return false
-+	}
-+	// Go 1.18+ message: "x509: certificate relies on legacy Common Name field, use SANs instead"
-+	return strings.Contains(err.Error(), "x509: certificate relies on legacy Common Name field")
-+}
-+
 +// executePIATokenRequestAlt executes a v2 token request against the public endpoint
-+// (POST JSON body), using system DNS while still trusting the PIA CA bundle.
++// (POST JSON body), using system DNS and public CAs (plus PIA CA if available).
 +func (p *PIAClient) executePIATokenRequestAlt(url string) (*http.Response, error) {
 +	bodyBytes, err := json.Marshal(map[string]string{
 +		"username": p.username,
@@ -63,21 +62,17 @@ index 209f398..9a20c70 100644
 +	}
 +	req.Header.Set("Content-Type", "application/json")
 +
-+	// Add certificate to shared pool
-+	err = p.downloadPIACertificate()
-+	if err != nil {
-+		return nil, errors.Wrap(err, "error downloading ca certificate")
-+	}
-+
-+	// Use system roots + PIA CA (do not replace system trust),
-+	// since the public endpoint is signed by public CAs.
++	// Public endpoint is signed by public CAs; append PIA CA only if available.
 +	caCertPool, _ := x509.SystemCertPool()
 +	if caCertPool == nil {
 +		caCertPool = x509.NewCertPool()
 +	}
-+	caCertPool.AppendCertsFromPEM(p.caCert)
++	if err := p.downloadPIACertificate(); err == nil && len(p.caCert) > 0 {
++		caCertPool.AppendCertsFromPEM(p.caCert)
++	}
 +
 +	client := &http.Client{
++		Timeout: 15 * time.Second,
 +		Transport: &http.Transport{
 +			TLSClientConfig: &tls.Config{
 +				RootCAs: caCertPool,
@@ -89,6 +84,7 @@ index 209f398..9a20c70 100644
 +	if err != nil {
 +		return nil, err
 +	}
++	defer resp.Body.Close()
 +
 +	body, err := io.ReadAll(resp.Body)
 +	if err != nil {
@@ -106,3 +102,68 @@ index 209f398..9a20c70 100644
  // AddKey
  func (p *PIAClient) AddKey(token, publickey string) (AddKeyResult, error) {
  	var addKeyResp AddKeyResult
+@@ -275,40 +334,25 @@ func (p *PIAClient) executePIARequest(server Server, url, token string) (*http.R
+ 	caCertPool := x509.NewCertPool()
+ 	caCertPool.AppendCertsFromPEM(p.caCert)
+ 
+-	// Create DNS resolver for PIA addresses
+-	zone := &dns.Zone{
+-		Origin: "",
+-		TTL:    5 * time.Minute,
+-		RRs: dns.RRSet{
+-			server.Cn: {
+-				dns.TypeA: []dns.Record{
+-					&dns.A{A: net.ParseIP(server.IP)},
+-				},
+-			},
+-		},
+-	}
+-	mux := new(dns.ResolveMux)
+-	mux.Handle(dns.TypeANY, zone.Origin, zone)
+-	resolver := &net.Resolver{
+-		PreferGo: true,
+-		Dial: (&dns.Client{
+-			Resolver: mux,
+-		}).Dial,
+-	}
+-
+-	// Set custom DNS server
++	// Dial the PIA server IP directly while verifying TLS against server.Cn.
+ 	dialer := &net.Dialer{
+-		Resolver: resolver,
++		Timeout: 10 * time.Second,
+ 	}
+ 
+ 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+-		return dialer.DialContext(ctx, network, addr)
++		_, port, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, err
++		}
++		return dialer.DialContext(ctx, network, net.JoinHostPort(server.IP, port))
+ 	}
+ 
+ 	client := &http.Client{
++		Timeout: 15 * time.Second,
+ 		Transport: &http.Transport{
+ 			TLSClientConfig: &tls.Config{
+-				RootCAs: caCertPool,
++				RootCAs:    caCertPool,
++				ServerName: server.Cn,
+ 			},
+ 			DialContext: dialContext,
+ 		},
+@@ -343,10 +387,12 @@ func (p *PIAClient) downloadPIACertificate() error {
+ 	}
+ 
+ 	// Download certificate
+-	resp, err := http.Get("https://raw.githubusercontent.com/pia-foss/desktop/master/daemon/res/ca/rsa_4096.crt")
++	httpClient := &http.Client{Timeout: 15 * time.Second}
++	resp, err := httpClient.Get("https://raw.githubusercontent.com/pia-foss/desktop/master/daemon/res/ca/rsa_4096.crt")
+ 	if err != nil {
+ 		return err
+ 	}
++	defer resp.Body.Close()
+ 
+ 	// Parse certificate
+ 	p.caCert, err = ioutil.ReadAll(resp.Body)

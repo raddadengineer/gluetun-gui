@@ -236,6 +236,18 @@ export default function Logs() {
     return out;
   }, [logs, filter, sourceFilters, levelFilters]);
 
+  const logCounts = useMemo(() => {
+    let errors = 0;
+    let warnings = 0;
+    let infos = 0;
+    for (const r of logs) {
+      if (r.level === 'error') errors++;
+      else if (r.level === 'warning') warnings++;
+      else if (r.level === 'info') infos++;
+    }
+    return { errors, warnings, infos, total: logs.length };
+  }, [logs]);
+
   const visibleLogs = useMemo(() => {
     if (renderLimit <= 0) return filteredLogs;
     if (filteredLogs.length <= renderLimit) return filteredLogs;
@@ -482,6 +494,56 @@ export default function Logs() {
               color: 'var(--text-primary)', outline: 'none', fontSize: '14px' 
             }}
           />
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`log-severity-chip ${logCounts.errors > 0 ? 'chip-error' : ''}`}
+            onClick={() => {
+              setLevelFilters({
+                error: true,
+                warning: false,
+                info: false,
+                debug: false,
+                other: false,
+              });
+            }}
+            title="Click to view only Errors"
+          >
+            <span className="material-icons-round" style={{ fontSize: '15px' }}>error</span>
+            {logCounts.errors} {logCounts.errors === 1 ? 'Error' : 'Errors'}
+          </button>
+
+          <button
+            type="button"
+            className={`log-severity-chip ${logCounts.warnings > 0 ? 'chip-warning' : ''}`}
+            onClick={() => {
+              setLevelFilters({
+                error: false,
+                warning: true,
+                info: false,
+                debug: false,
+                other: false,
+              });
+            }}
+            title="Click to view only Warnings"
+          >
+            <span className="material-icons-round" style={{ fontSize: '15px' }}>warning</span>
+            {logCounts.warnings} {logCounts.warnings === 1 ? 'Warning' : 'Warnings'}
+          </button>
+
+          <button
+            type="button"
+            className="log-severity-chip chip-info"
+            onClick={() => {
+              setLevelFilters({ error: true, warning: true, info: true, debug: true, other: true });
+            }}
+            title="Reset to all log levels"
+          >
+            <span className="material-icons-round" style={{ fontSize: '15px' }}>list</span>
+            {logCounts.total} Total
+          </button>
         </div>
         
         <MultiSelectDropdown

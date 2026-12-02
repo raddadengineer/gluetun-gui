@@ -77,6 +77,19 @@ the runtime environment likely lacks system root CAs (Alpine: install `ca-certif
 - **409 "Container operation in progress":** another save, failover, restart, or recreate is already running. Wait for it to finish (Dashboard buttons show "Waiting…" while busy) and retry.
 - **Recreate failed with rollback:** before each recreate the GUI writes **`data/recreate-backup.json`** (inspect snapshot). If the new container fails to start, the server attempts to restore the previous container from that snapshot. Check **`docker compose logs gluetun-gui`** for `[Recreate]` lines; if rollback also fails, run **`docker compose up -d gluetun`** manually.
 
+## Gluetun log: `[http server] 401 GET /v1/publicip/ip wrote 13B`
+
+In Gluetun v3.39.1+, all built-in HTTP control server endpoints (port 8000) require authentication by default.
+
+When `gluetun-gui` checks outbound connectivity, it probes `http://127.0.0.1:8000/v1/publicip/ip` first before falling back to `ipify` or plain HTTP. If Gluetun has auth enabled and no credentials are provided:
+1. Gluetun responds with `401 Unauthorized` (`13B`).
+2. The GUI monitor detects this, skips future unauthenticated control server probes to prevent log spam, and uses external HTTP probes (`ipify`) instead. Your VPN connection remains active and healthy.
+
+To resolve or customize control server authentication in your stack:
+- **Allow unauthenticated control server queries (simplest):** Set `HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"none"}` in your Gluetun container environment.
+- **Use an API key:** Set `HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"apikey","apikey":"your-key"}` on Gluetun, and set `GLUETUN_CONTROL_SERVER_API_KEY=your-key` in `gui-config.env` (or GUI environment).
+- **Silence Gluetun HTTP server access logs:** Set `HTTP_CONTROL_SERVER_LOG=off` in your Gluetun container environment.
+
 ## Still stuck
 
 Collect **`docker compose logs gluetun-gui`**, **`docker compose logs gluetun`** (redact secrets), and open an issue with compose layout (no passwords).

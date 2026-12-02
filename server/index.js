@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const { exec, execFile } = require('child_process');
 const https = require('https');
 const http = require('http');
+const crypto = require('crypto');
 
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -777,6 +778,7 @@ app.post('/api/restart', authenticateToken, async (req, res) => {
 
             const container = docker.getContainer(gluetun.Id);
             await container.restart();
+            resetGluetunControlAuthState();
         });
         scheduleSessionIpEnrichment(true);
         res.json({ message: 'Gluetun restarted successfully' });
@@ -868,6 +870,7 @@ app.get('/api/logs', authenticateToken, async (req, res) => {
 });
 
 async function recreateGluetunContainerCore(newEnvObj) {
+    resetGluetunControlAuthState();
     // Write the flat gluetun.env backup file
     const envLines = Object.entries(newEnvObj)
         .filter(([_, v]) => v !== undefined && v !== null && v.toString().trim() !== '' && v !== 'undefined')
@@ -938,15 +941,20 @@ async function recreateGluetunContainerCore(newEnvObj) {
         filteredOldEnv = filteredOldEnv.filter(e => !e.split('=')[0].startsWith('WIREGUARD_'));
     }
 
-    // Drop legacy mullvad and prep GODEBUG for old Go CN certificate support
-    filteredOldEnv = filteredOldEnv.map(e => {
-        if (e.startsWith('DNS_UPSTREAM_RESOLVERS=') || e.startsWith('DOT_PROVIDERS=')) {
-            return e.split('=')[0] + '=' + e.split('=')[1].split(',').map(s => s.trim().toLowerCase() === 'mullvad' ? 'quad9' : s).join(',');
-        }
-        return e;
-    }).filter(e => !e.startsWith('GODEBUG='));
+    // Drop legacy mullvad, obsolete/legacy env keys, and upgrade OpenVPN 2.6 -> 2.7
+    filteredOldEnv = filteredOldEnv
+        .map(e => {
+            if (e.startsWith('DNS_UPSTREAM_RESOLVERS=') || e.startsWith('DOT_PROVIDERS=')) {
+                return e.split('=')[0] + '=' + e.split('=')[1].split(',').map(s => s.trim().toLowerCase() === 'mullvad' ? 'quad9' : s).join(',');
+            }
+            if (e === 'OPENVPN_VERSION=2.6') {
+                return 'OPENVPN_VERSION=2.7';
+            }
+            return e;
+        })
+        .filter(e => !e.startsWith('GODEBUG=') && !e.startsWith('BLOCK_SURVEILLANCE=') && !e.startsWith('DOT='));
 
-    const mergedEnv = [...filteredOldEnv, ...envLines, 'GODEBUG=x509ignoreCN=0'];
+    const mergedEnv = [...filteredOldEnv, ...envLines];
 
     const createOpts = {
         name: inspectData.Name.replace(/^\//, ''),
@@ -1196,6 +1204,23 @@ async function migrateGuiEnvConfigInPlace(config) {
         }
     }
 
+    // Gluetun >= Alpine 3.24 removed OpenVPN 2.6 (only 2.5 and 2.7 remain)
+    if (String(config.OPENVPN_VERSION || '').trim() === '2.6') {
+        config.OPENVPN_VERSION = '2.7';
+        didMigrate = true;
+        console.log('[Config] Migrated OPENVPN_VERSION 2.6 → 2.7 for latest Gluetun');
+    }
+
+    // Remove obsolete/legacy DNS flags that warn or disable DNS_SERVER on latest Gluetun
+    if (Object.prototype.hasOwnProperty.call(config, 'BLOCK_SURVEILLANCE')) {
+        delete config.BLOCK_SURVEILLANCE;
+        didMigrate = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(config, 'DOT')) {
+        delete config.DOT;
+        didMigrate = true;
+    }
+
     // Persist migrated values back to .env so Gluetun never sees stale/deprecated vars
     if (didMigrate || didPiaOpenVpnRegionMigrate) {
         let newEnv = '';
@@ -1314,6 +1339,30 @@ async function engineContainerRunningState() {
     return { exists: true, running: status === 'running', status, id: g.Id };
 }
 
+/** Check if running container is missing proxy settings configured in saved profile */
+function shouldAutoReapplyForProxies(mergedConfig, containerEnvMap) {
+    const c = mergedConfig || {};
+    const running = containerEnvMap || {};
+
+    const autoHttp = String(c.GUI_AUTO_ENABLE_HTTP_PROXY || '').trim().toLowerCase() === 'on';
+    const httpWanted = autoHttp || String(c.HTTPPROXY || '').trim().toLowerCase() === 'on';
+    const runningHttp = String(running.HTTPPROXY || '').trim().toLowerCase() === 'on';
+
+    if (httpWanted && !runningHttp) {
+        return { needsReapply: true, reason: 'HTTP proxy enabled in GUI settings but inactive in running container' };
+    }
+
+    const autoSs = String(c.GUI_AUTO_ENABLE_SHADOWSOCKS || '').trim().toLowerCase() === 'on';
+    const ssWanted = autoSs || String(c.SHADOWSOCKS || '').trim().toLowerCase() === 'on';
+    const runningSs = String(running.SHADOWSOCKS || '').trim().toLowerCase() === 'on';
+
+    if (ssWanted && !runningSs) {
+        return { needsReapply: true, reason: 'Shadowsocks proxy enabled in GUI settings but inactive in running container' };
+    }
+
+    return { needsReapply: false };
+}
+
 app.get('/api/config', authenticateToken, async (req, res) => {
     try {
         if (!fs.existsSync(ENV_PATH)) {
@@ -1321,6 +1370,15 @@ app.get('/api/config', authenticateToken, async (req, res) => {
         }
         const config = readGuiEnvConfigMapFromDisk();
         await migrateGuiEnvConfigInPlace(config);
+        if (!config.GLUETUN_CONTROL_SERVER_API_KEY && config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE) {
+            try {
+                const roleStr = String(config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE).trim().replace(/^['"]|['"]$/g, '');
+                const role = JSON.parse(roleStr);
+                if (role.auth === 'apikey' && role.apikey) {
+                    config.GLUETUN_CONTROL_SERVER_API_KEY = String(role.apikey).trim();
+                }
+            } catch { /* ignore */ }
+        }
         res.json(config);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1329,6 +1387,7 @@ app.get('/api/config', authenticateToken, async (req, res) => {
 
 /** Persist GUI .env and recreate Gluetun (same pipeline as POST /api/config). */
 async function applyGuiConfiguration(config) {
+    resetGluetunControlAuthState();
     // PIA OpenVPN: Gluetun reads OPENVPN_USER/PASSWORD, not PIA_* (those are GUI-only and stripped below).
     const prov = String(config.VPN_SERVICE_PROVIDER || '').toLowerCase();
     const isPia = prov.includes('private internet access');
@@ -1358,6 +1417,24 @@ async function applyGuiConfiguration(config) {
         }
     }
 
+    // Control server auth synchronization
+    let parsedControlRole = null;
+    if (config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE) {
+        try {
+            const roleStr = String(config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE).trim().replace(/^['"]|['"]$/g, '');
+            parsedControlRole = JSON.parse(roleStr);
+        } catch { /* ignore */ }
+    }
+    if (parsedControlRole && parsedControlRole.auth && parsedControlRole.auth !== 'apikey') {
+        delete config.GLUETUN_CONTROL_SERVER_API_KEY;
+    } else if (config.GLUETUN_CONTROL_SERVER_API_KEY && String(config.GLUETUN_CONTROL_SERVER_API_KEY).trim()) {
+        const key = String(config.GLUETUN_CONTROL_SERVER_API_KEY).trim();
+        config.GLUETUN_CONTROL_SERVER_API_KEY = key;
+        config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE = JSON.stringify({ auth: 'apikey', apikey: key });
+    } else if (parsedControlRole && parsedControlRole.auth === 'apikey' && parsedControlRole.apikey) {
+        config.GLUETUN_CONTROL_SERVER_API_KEY = String(parsedControlRole.apikey).trim();
+    }
+
     // DNS: prevent invalid recursion when using plaintext upstream DNS.
     // Plain upstream addresses must not point to the internal DNS listener (127.0.0.1:53).
     const resolverType = String(config.DNS_UPSTREAM_RESOLVER_TYPE || '').trim().toLowerCase();
@@ -1375,6 +1452,20 @@ async function applyGuiConfiguration(config) {
         if (config.DNS_UPSTREAM_RESOLVERS && String(config.DNS_UPSTREAM_RESOLVERS).trim()) {
             delete config.DNS_UPSTREAM_RESOLVERS;
         }
+    }
+
+    // Auto-enable proxy synchronization
+    if (config.HTTPPROXY === 'off' && config.GUI_AUTO_ENABLE_HTTP_PROXY === 'on') {
+        config.GUI_AUTO_ENABLE_HTTP_PROXY = 'off';
+    }
+    if (config.SHADOWSOCKS === 'off' && config.GUI_AUTO_ENABLE_SHADOWSOCKS === 'on') {
+        config.GUI_AUTO_ENABLE_SHADOWSOCKS = 'off';
+    }
+    if (config.GUI_AUTO_ENABLE_HTTP_PROXY === 'on') {
+        config.HTTPPROXY = 'on';
+    }
+    if (config.GUI_AUTO_ENABLE_SHADOWSOCKS === 'on') {
+        config.SHADOWSOCKS = 'on';
     }
 
     const beforeGui = parseEnvFileToMap(ENV_PATH);
@@ -1407,6 +1498,8 @@ async function applyGuiConfiguration(config) {
         'GUI_DIFF_HISTORY_MAX',
         'GUI_AUTOSTART_GLUETUN',
         'GUI_AUTOSTART_DELAY_MS',
+        'GUI_AUTO_ENABLE_HTTP_PROXY',
+        'GUI_AUTO_ENABLE_SHADOWSOCKS',
         'GUI_MONITOR_INTERVAL_MS_HEALTHY',
         'GUI_MONITOR_INTERVAL_MS_FAILING',
         'GUI_MONITOR_FAIL_THRESHOLD',
@@ -1434,6 +1527,10 @@ async function applyGuiConfiguration(config) {
         'GUI_SABNZBD_INSECURE_TLS',
         'GUI_SABNZBD_AUTO_PAUSE_ON_VPN_DOWN',
         'GUI_SABNZBD_AUTO_RESUME_ON_VPN_UP',
+        // Gluetun control server auth (GUI-only overrides)
+        'GLUETUN_CONTROL_SERVER_API_KEY',
+        'GLUETUN_CONTROL_SERVER_USERNAME',
+        'GLUETUN_CONTROL_SERVER_PASSWORD',
     ];
     const gluetunEnv = { ...config };
     guiOnlyKeys.forEach(k => delete gluetunEnv[k]);
@@ -1487,13 +1584,14 @@ async function applyGuiConfiguration(config) {
             .join(',');
     }
 
-    // Backward compatibility: Settings UI can drive resolver type; older envs used DOT=on/off.
-    // When DNS_UPSTREAM_RESOLVER_TYPE is set, prefer it.
-    if (gluetunEnv.DNS_UPSTREAM_RESOLVER_TYPE) {
-        const t = String(gluetunEnv.DNS_UPSTREAM_RESOLVER_TYPE || '').trim().toLowerCase();
-        if (t === 'dot') gluetunEnv.DOT = 'on';
-        else if (t === 'plain') gluetunEnv.DOT = 'off';
-        // doh is separate in Gluetun; leave DOT unset for it.
+    if (String(gluetunEnv.OPENVPN_VERSION || '').trim() === '2.6') {
+        gluetunEnv.OPENVPN_VERSION = '2.7';
+    }
+
+    // Ensure Gluetun's built-in DNS server stays enabled when DNS_UPSTREAM_RESOLVER_TYPE is set;
+    // do not emit legacy DOT=on/off (in latest Gluetun, DOT is an alias for DNS_SERVER, not resolver type).
+    if (gluetunEnv.DNS_UPSTREAM_RESOLVER_TYPE && !gluetunEnv.DNS_SERVER) {
+        gluetunEnv.DNS_SERVER = 'on';
     }
 
     if (gluetunEnv.WIREGUARD_ADDRESSES) {
@@ -1504,7 +1602,7 @@ async function applyGuiConfiguration(config) {
         gluetunEnv.WIREGUARD_ADDRESSES = ipv4;
     }
 
-    ['FIREWALL', 'FIREWALL_DEBUG'].forEach(k => delete gluetunEnv[k]);
+    ['FIREWALL', 'FIREWALL_DEBUG', 'BLOCK_SURVEILLANCE', 'DOT'].forEach(k => delete gluetunEnv[k]);
 
     if (gluetunEnv.VPN_SERVICE_PROVIDER === 'private internet access' && gluetunEnv.VPN_TYPE === 'wireguard') {
         gluetunEnv.VPN_SERVICE_PROVIDER = 'custom';
@@ -1959,7 +2057,7 @@ function parseEnvImportText(raw) {
 }
 
 function redactEnvTextForExport(text) {
-    const exact = /^(GUI_PASSWORD|PIA_PASSWORD|OPENVPN_PASSWORD|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|OPENVPN_KEY_PASSPHRASE|VPN_PORT_FORWARDING_PASSWORD|HTTPPROXY_PASSWORD|SHADOWSOCKS_PASSWORD|PUBLICIP_API_TOKEN|UPDATER_PROTONVPN_PASSWORD|OPENVPN_KEY|OPENVPN_ENCRYPTED_KEY|OPENVPN_CERT)$/i;
+    const exact = /^(GUI_PASSWORD|PIA_PASSWORD|OPENVPN_PASSWORD|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|OPENVPN_KEY_PASSPHRASE|VPN_PORT_FORWARDING_PASSWORD|HTTPPROXY_PASSWORD|SHADOWSOCKS_PASSWORD|PUBLICIP_API_TOKEN|UPDATER_PROTONVPN_PASSWORD|OPENVPN_KEY|OPENVPN_ENCRYPTED_KEY|OPENVPN_CERT|GLUETUN_CONTROL_SERVER_API_KEY|GLUETUN_CONTROL_SERVER_PASSWORD|HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE)$/i;
     const loose = /PASSWORD|_SECRET$|_TOKEN$|PRIVATE_KEY|PRESHARED/i;
     return text.split('\n').map(line => {
         const t = line.trim();
@@ -1975,7 +2073,7 @@ function redactEnvTextForExport(text) {
 }
 
 function shouldRedactKeyForDiff(key) {
-    const exact = /^(GUI_PASSWORD|PIA_PASSWORD|OPENVPN_PASSWORD|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|OPENVPN_KEY_PASSPHRASE|VPN_PORT_FORWARDING_PASSWORD|HTTPPROXY_PASSWORD|SHADOWSOCKS_PASSWORD|PUBLICIP_API_TOKEN|UPDATER_PROTONVPN_PASSWORD|OPENVPN_KEY|OPENVPN_ENCRYPTED_KEY|OPENVPN_CERT|GUI_NOTIFY_WEBHOOK_SECRET)$/i;
+    const exact = /^(GUI_PASSWORD|PIA_PASSWORD|OPENVPN_PASSWORD|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|OPENVPN_KEY_PASSPHRASE|VPN_PORT_FORWARDING_PASSWORD|HTTPPROXY_PASSWORD|SHADOWSOCKS_PASSWORD|PUBLICIP_API_TOKEN|UPDATER_PROTONVPN_PASSWORD|OPENVPN_KEY|OPENVPN_ENCRYPTED_KEY|OPENVPN_CERT|GUI_NOTIFY_WEBHOOK_SECRET|GLUETUN_CONTROL_SERVER_API_KEY|GLUETUN_CONTROL_SERVER_PASSWORD|HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE)$/i;
     const loose = /PASSWORD|_SECRET$|_TOKEN$|PRIVATE_KEY|PRESHARED/i;
     return exact.test(key) || loose.test(key);
 }
@@ -2422,62 +2520,73 @@ app.post('/api/config', authenticateToken, async (req, res) => {
 });
 
 // ── Shared Servers Caching Logic ───────────────────────────────────────────
-let gluetunServersCache = null;
-let lastServerFetchTime = 0;
-// BUG 6: track the in-flight promise so concurrent cold-cache requests share
-// a single outbound fetch instead of racing (thundering-herd prevention).
-let fetchGluetunServersInFlight = null;
+const GLUETUN_SERVERS_CACHE_TTL_MS = 86400000;
+const gluetunProviderServersCache = new Map();
+const fetchGluetunProviderInFlight = new Map();
 
-async function fetchGluetunServers() {
-    if (gluetunServersCache && Date.now() - lastServerFetchTime < 86400000) {
-        return gluetunServersCache;
+function normalizeGluetunProviderKey(provider) {
+    const key = String(provider || '').trim().toLowerCase();
+    if (!key) return '';
+    return key === 'pia' ? 'private internet access' : key;
+}
+
+/**
+ * Fetch per-provider server data from qdm12/gluetun-servers (used by Gluetun v3.41+).
+ * Returns `{ servers: [...] }` or `null` if the provider file does not exist (404).
+ */
+async function fetchGluetunProviderServers(provider) {
+    const key = normalizeGluetunProviderKey(provider);
+    if (!key) return null;
+
+    const cached = gluetunProviderServersCache.get(key);
+    if (cached && Date.now() - cached.fetchedAt < GLUETUN_SERVERS_CACHE_TTL_MS) {
+        return cached.data;
     }
-    // Return the already-running promise if one exists.
-    if (fetchGluetunServersInFlight) return fetchGluetunServersInFlight;
-    fetchGluetunServersInFlight = new Promise((resolve, reject) => {
-        const url = 'https://raw.githubusercontent.com/qdm12/gluetun/master/internal/storage/servers.json';
+    if (fetchGluetunProviderInFlight.has(key)) {
+        return fetchGluetunProviderInFlight.get(key);
+    }
+
+    const promise = new Promise((resolve, reject) => {
+        const url = `https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/${encodeURIComponent(key)}.json`;
         const opts = {
-            headers: { 'User-Agent': 'gluetun-gui/1.0 (+https://github.com/qdm12/gluetun)' },
+            headers: { 'User-Agent': 'gluetun-gui/1.0 (+https://github.com/passteque/gluetun)' },
         };
         const req = https.get(url, opts, (res) => {
-            if (res.statusCode !== 200) return reject(new Error('Failed to fetch servers.json'));
+            if (res.statusCode === 404) {
+                res.resume();
+                gluetunProviderServersCache.set(key, { data: null, fetchedAt: Date.now() });
+                return resolve(null);
+            }
+            if (res.statusCode !== 200) {
+                res.resume();
+                return reject(new Error(`Failed to fetch servers for ${key} (HTTP ${res.statusCode})`));
+            }
             let data = '';
             res.on('data', chunk => data += chunk);
             res.on('end', () => {
                 try {
-                    gluetunServersCache = JSON.parse(data);
-                    lastServerFetchTime = Date.now();
-                    resolve(gluetunServersCache);
+                    const parsed = JSON.parse(data);
+                    if (!parsed || !Array.isArray(parsed.servers)) {
+                        return reject(new Error(`Invalid server list payload for ${key}`));
+                    }
+                    gluetunProviderServersCache.set(key, { data: parsed, fetchedAt: Date.now() });
+                    resolve(parsed);
                 } catch (e) {
                     reject(e);
                 }
             });
         }).on('error', reject);
-        req.setTimeout(20000, () => { req.destroy(new Error('fetchGluetunServers timeout after 20s')); });
+        req.setTimeout(20000, () => { req.destroy(new Error(`fetchGluetunProviderServers(${key}) timeout after 20s`)); });
     }).finally(() => {
-        fetchGluetunServersInFlight = null;
+        fetchGluetunProviderInFlight.delete(key);
     });
-    return fetchGluetunServersInFlight;
+
+    fetchGluetunProviderInFlight.set(key, promise);
+    return promise;
 }
 
 function isPiaProviderName(provider) {
     return String(provider || '').trim().toLowerCase() === 'private internet access';
-}
-
-/** Resolve GUI `VPN_SERVICE_PROVIDER` to a Gluetun `servers.json` provider block (keys are lowercase, e.g. `private internet access`). */
-function findServersJsonProvider(serversData, provider) {
-    const raw = String(provider || '').trim();
-    if (!raw) return null;
-    const direct = serversData[raw];
-    if (direct && typeof direct === 'object' && Array.isArray(direct.servers)) return direct;
-    const low = raw.toLowerCase();
-    for (const key of Object.keys(serversData)) {
-        if (key === 'version') continue;
-        const block = serversData[key];
-        if (!block || typeof block !== 'object' || !Array.isArray(block.servers)) continue;
-        if (key.toLowerCase() === low) return block;
-    }
-    return null;
 }
 
 /**
@@ -2485,8 +2594,7 @@ function findServersJsonProvider(serversData, provider) {
  * string for `SERVER_REGIONS`. Gluetun validates PIA OpenVPN against these region labels, not internal hostnames.
  */
 async function getPiaOpenVpnAliasToRegionMap() {
-    const serversData = await fetchGluetunServers();
-    const providerData = serversData['private internet access'];
+    const providerData = await fetchGluetunProviderServers('private internet access');
     const map = new Map();
     if (!providerData?.servers) return map;
     for (const s of providerData.servers) {
@@ -2500,10 +2608,9 @@ async function getPiaOpenVpnAliasToRegionMap() {
     return map;
 }
 
-/** Regions that have at least one PIA OpenVPN server with `port_forward: true` in Gluetun's servers.json (matches Gluetun's PF-only filter). */
+/** Regions that have at least one PIA OpenVPN server with `port_forward: true` in Gluetun's server list (matches Gluetun's PF-only filter). */
 async function getPiaOpenVpnPfRegionSet() {
-    const serversData = await fetchGluetunServers();
-    const providerData = serversData['private internet access'];
+    const providerData = await fetchGluetunProviderServers('private internet access');
     const regions = new Set();
     if (!providerData?.servers) return regions;
     for (const s of providerData.servers) {
@@ -2652,11 +2759,10 @@ app.get('/api/helpers/servers', authenticateToken, async (req, res) => {
             });
         }
 
-        // Fetch Master Gluetun servers.json
-        const serversData = await fetchGluetunServers();
-        const providerData = findServersJsonProvider(serversData, provider);
+        // Fetch per-provider server list from qdm12/gluetun-servers
+        const providerData = await fetchGluetunProviderServers(provider);
         if (!providerData) {
-            console.warn(`[ServerList] /api/helpers/servers: unknown provider (no servers.json match): "${provider}"`);
+            console.warn(`[ServerList] /api/helpers/servers: unknown provider (no gluetun-servers match): "${provider}"`);
             return res.json({
                 countries: [],
                 regions: [],
@@ -2916,6 +3022,19 @@ async function applyPiaWireguardFromCredentialsCore({
         if (epParts[1]) endpointPort = epParts[1];
     }
 
+    let envVars = {};
+    if (fs.existsSync(ENV_PATH)) {
+        // BUG 2/3: use parseEnvFileToMap to avoid duplicating (and silently trimming) env parsing logic
+        envVars = parseEnvFileToMap(ENV_PATH);
+    }
+
+    if (String(envVars.GUI_AUTO_ENABLE_HTTP_PROXY || '').trim().toLowerCase() === 'on') {
+        envVars.HTTPPROXY = 'on';
+    }
+    if (String(envVars.GUI_AUTO_ENABLE_SHADOWSOCKS || '').trim().toLowerCase() === 'on') {
+        envVars.SHADOWSOCKS = 'on';
+    }
+
     const parsedVars = {
         VPN_SERVICE_PROVIDER: 'custom',
         VPN_TYPE: 'wireguard',
@@ -2933,6 +3052,28 @@ async function applyPiaWireguardFromCredentialsCore({
         parsedVars.VPN_PORT_FORWARDING_PASSWORD = PIA_PASSWORD;
     }
 
+    const preservedKeys = [
+        'HTTPPROXY', 'HTTPPROXY_LOG', 'HTTPPROXY_PORT', 'HTTPPROXY_LISTENING_ADDRESS', 'HTTPPROXY_USER', 'HTTPPROXY_PASSWORD', 'HTTPPROXY_STEALTH',
+        'SHADOWSOCKS', 'SHADOWSOCKS_LOG', 'SHADOWSOCKS_PORT', 'SHADOWSOCKS_LISTENING_ADDRESS', 'SHADOWSOCKS_PASSWORD', 'SHADOWSOCKS_METHOD', 'SHADOWSOCKS_CIPHER',
+        'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE', 'HTTP_CONTROL_SERVER_LOG', 'HTTP_CONTROL_SERVER_ADDRESS',
+        'DNS_SERVER', 'DNS_UPSTREAM_RESOLVER_TYPE', 'DNS_UPSTREAM_RESOLVERS', 'DNS_UPSTREAM_PLAIN_ADDRESSES', 'DNS_CACHING', 'DNS_UPSTREAM_IPV6',
+        'BLOCK_MALICIOUS', 'BLOCK_ADS', 'LOG_LEVEL', 'WIREGUARD_MTU',
+    ];
+    preservedKeys.forEach((pk) => {
+        if (envVars[pk]) {
+            parsedVars[pk] = envVars[pk];
+        }
+    });
+    if (!parsedVars.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE && envVars.GLUETUN_CONTROL_SERVER_API_KEY && String(envVars.GLUETUN_CONTROL_SERVER_API_KEY).trim()) {
+        parsedVars.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE = JSON.stringify({
+            auth: 'apikey',
+            apikey: String(envVars.GLUETUN_CONTROL_SERVER_API_KEY).trim(),
+        });
+    }
+    if (parsedVars.DNS_UPSTREAM_RESOLVER_TYPE && !parsedVars.DNS_SERVER) {
+        parsedVars.DNS_SERVER = 'on';
+    }
+
     const gluetunEnvFile = Object.entries(parsedVars)
         .filter(([_, v]) => v !== undefined && v !== null && v.toString().trim() !== '' && v !== 'undefined')
         .map(([k, v]) => `${k}=${v}`)
@@ -2940,12 +3081,6 @@ async function applyPiaWireguardFromCredentialsCore({
 
     writeFileAtomic(GLUETUN_ENV_PATH, gluetunEnvFile);
     console.log('[PIA-WG] Wrote gluetun env to:', GLUETUN_ENV_PATH);
-
-    let envVars = {};
-    if (fs.existsSync(ENV_PATH)) {
-        // BUG 2/3: use parseEnvFileToMap to avoid duplicating (and silently trimming) env parsing logic
-        envVars = parseEnvFileToMap(ENV_PATH);
-    }
     // If PIA PF is enabled and the generator did not produce a server name,
     // keep the last known SERVER_NAMES so Gluetun port-forwarding doesn't panic.
     if (pfOn && !serverName && envVars.SERVER_NAMES) {
@@ -3006,6 +3141,11 @@ async function applyPiaWireguardFromCredentialsCore({
         recreateEnv.SERVER_NAMES = serverName;
         console.log(`[PIA-WG] Syncing SERVER_NAMES=${serverName} for port forwarding support.`);
     }
+    preservedKeys.forEach((pk) => {
+        if (parsedVars[pk]) {
+            recreateEnv[pk] = parsedVars[pk];
+        }
+    });
 
     let restartMsg = '';
     try {
@@ -3185,10 +3325,90 @@ function extractIPv4FromExecOutput(text) {
     return m ? m[1] : null;
 }
 
+// State tracking to prevent repeatedly querying an auth-protected Gluetun control server without credentials or with rejected credentials.
+let gluetunControlRequiresAuth = false;
+let gluetunControlAuthFailed = false;
+let gluetunControlAuthStreak = 0;
+
+function resetGluetunControlAuthState() {
+    gluetunControlRequiresAuth = false;
+    gluetunControlAuthFailed = false;
+    gluetunControlAuthStreak = 0;
+}
+
+function getGluetunControlAuthHeader(envMap) {
+    let sourceMap = envMap && typeof envMap === 'object' ? envMap : {};
+    if (fs.existsSync(ENV_PATH)) {
+        try {
+            const fileEnv = parseEnvFileToMap(ENV_PATH);
+            sourceMap = { ...fileEnv, ...sourceMap };
+        } catch { /* ignore */ }
+    }
+
+    const defaultRole = sourceMap.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE;
+    if (defaultRole && typeof defaultRole === 'string') {
+        const sanitize = (v) => String(v || '').replace(/[\r\n]/g, '').trim();
+        try {
+            const roleStr = defaultRole.trim().replace(/^['"]|['"]$/g, '');
+            const role = JSON.parse(roleStr);
+            if (role.auth === 'none') {
+                return null;
+            }
+            if (role.auth === 'apikey' && role.apikey) {
+                return `X-API-Key: ${sanitize(role.apikey)}`;
+            }
+            if (role.auth === 'basic' && role.username && role.password) {
+                const creds = Buffer.from(`${sanitize(role.username)}:${sanitize(role.password)}`).toString('base64');
+                return `Authorization: Basic ${creds}`;
+            }
+        } catch {
+            // Ignore malformed JSON
+        }
+    }
+
+    const sanitize = (v) => String(v || '').replace(/[\r\n]/g, '').trim();
+    const apiKey = sourceMap.GLUETUN_CONTROL_SERVER_API_KEY || sourceMap.HTTP_CONTROL_SERVER_API_KEY;
+    if (apiKey && typeof apiKey === 'string' && apiKey.trim()) {
+        return `X-API-Key: ${sanitize(apiKey)}`;
+    }
+
+    const username = sourceMap.GLUETUN_CONTROL_SERVER_USERNAME || sourceMap.HTTP_CONTROL_SERVER_USER || sourceMap.HTTP_CONTROL_SERVER_USERNAME;
+    const password = sourceMap.GLUETUN_CONTROL_SERVER_PASSWORD || sourceMap.HTTP_CONTROL_SERVER_PASSWORD;
+    if (username && password) {
+        const creds = Buffer.from(`${sanitize(username)}:${sanitize(password)}`).toString('base64');
+        return `Authorization: Basic ${creds}`;
+    }
+
+    return null;
+}
+
+function isControlAuthError(text) {
+    if (!text || typeof text !== 'string') return false;
+    return (
+        /Authentication Failed/i.test(text) ||
+        /\bUnauthorized\b/i.test(text) ||
+        /\bForbidden\b/i.test(text) ||
+        /401\s+Unauthorized/i.test(text) ||
+        /requires auth/i.test(text) ||
+        /authentication/i.test(text)
+    );
+}
+
+function shellEscapePosix(str) {
+    return "'" + String(str).replace(/'/g, "'\\''") + "'";
+}
+
+function buildControlWgetCmd(url, timeoutSec, authHeader) {
+    const headerOpt = authHeader ? `--header=${shellEscapePosix(authHeader)} ` : '';
+    const cleanUrl = String(url).replace(/^["']|["']$/g, '');
+    const u = shellEscapePosix(cleanUrl);
+    return `{ err=$(wget -O- ${headerOpt}--timeout=${timeoutSec} ${u} 2>&1 1>&3); rc=$?; [ "$rc" -eq 0 ] || printf '%s\\n' "$err"; } 3>&1`;
+}
+
 /**
  * Resolve public IP from inside Gluetun: control server → HTTPS JSON → plain HTTP (OpenVPN bring-up often needs the last).
  */
-async function execResolvePublicIp(container, vpnTypeMon) {
+async function execResolvePublicIp(container, vpnTypeMon, envMap = null) {
     const isOv = vpnTypeMon === 'openvpn';
     const ctrlTimeout = isOv ? 10 : 5;
     const httpsTimeout = isOv ? 20 : 10;
@@ -3197,15 +3417,43 @@ async function execResolvePublicIp(container, vpnTypeMon) {
     const collectHttps = isOv ? 25000 : 14000;
     const collectPlain = isOv ? 26000 : 16000;
 
-    const getIpCmd = `wget -qO- --timeout=${ctrlTimeout} http://127.0.0.1:8000/v1/publicip/ip`;
-    const ipExec = await container.exec({ Cmd: ['sh', '-c', getIpCmd], AttachStdout: true, AttachStderr: true });
-    const ipStream = await ipExec.start();
-    const ipOutput = await collectExecOutput(ipStream, collectCtrl);
+    let ipOutput = '';
+    let isAuthError = false;
 
-    const isAuthError = /Authentication Failed/i.test(ipOutput) || /\b401\b/.test(ipOutput);
-    if (ipOutput.includes('"public_ip"') && !isAuthError) {
-        const match = ipOutput.match(/"public_ip":"([^"]+)"/);
-        return { ok: true, publicIp: match ? match[1] : null, method: 'gluetun-control-server', preview: '' };
+    const authHeader = getGluetunControlAuthHeader(envMap);
+    // If the control server returned 401 without credentials, or rejected provided credentials,
+    // skip probing it to prevent repeatedly spamming "[http server] 401 GET /v1/publicip/ip wrote 13B" in Gluetun's log.
+    const shouldProbeControl = (!gluetunControlRequiresAuth || Boolean(authHeader)) && !gluetunControlAuthFailed;
+
+    if (shouldProbeControl) {
+        const getIpCmd = buildControlWgetCmd('http://127.0.0.1:8000/v1/publicip/ip', ctrlTimeout, authHeader);
+        const ipExec = await container.exec({ Cmd: ['sh', '-c', getIpCmd], AttachStdout: true, AttachStderr: true });
+        const ipStream = await ipExec.start();
+        ipOutput = await collectExecOutput(ipStream, collectCtrl);
+
+        if (ipOutput.includes('"public_ip"')) {
+            const match = ipOutput.match(/"public_ip":"([^"]+)"/);
+            if (match) {
+                gluetunControlRequiresAuth = false;
+                gluetunControlAuthFailed = false;
+                gluetunControlAuthStreak = 0;
+                return { ok: true, publicIp: match[1], method: 'gluetun-control-server', preview: '' };
+            }
+        }
+
+        isAuthError = isControlAuthError(ipOutput);
+        if (isAuthError) {
+            gluetunControlRequiresAuth = true;
+            if (authHeader) {
+                gluetunControlAuthFailed = true;
+                if (gluetunControlAuthStreak === 0) {
+                    console.log('[Monitor] Gluetun control server rejected credentials (401 Unauthorized). Skipping control server probe; falling back to external probes.');
+                }
+            } else if (gluetunControlAuthStreak === 0) {
+                console.log('[Monitor] Gluetun control server requires auth (401 Unauthorized). Skipping control server probe; falling back to external probes.');
+            }
+            gluetunControlAuthStreak++;
+        }
     }
 
     const ipifyCmd = `wget -qO- --timeout=${httpsTimeout} https://api.ipify.org?format=json`;
@@ -3242,7 +3490,7 @@ async function probeOutboundVpn(container) {
         const insp = await container.inspect();
         const envMap = envArrayToMap(insp.Config.Env);
         const vpnTypeMon = String(envMap.VPN_TYPE || 'wireguard').toLowerCase();
-        const r = await execResolvePublicIp(container, vpnTypeMon);
+        const r = await execResolvePublicIp(container, vpnTypeMon, envMap);
         if (r.ok) return { ok: true, publicIp: r.publicIp, method: r.method };
         return { ok: false, method: r.method || 'probe', detail: r.preview || 'empty response' };
     } catch (e) {
@@ -3327,17 +3575,29 @@ async function maybeAutostartGluetunOnStartup() {
                 if (g) {
                     const inspectData = await docker.getContainer(g.Id).inspect();
                     const envMap = envArrayToMap(inspectData?.Config?.Env || []);
-                    if (!looksLikeSavedVpnSettings(envMap)) {
+                    const vpnIncomplete = !looksLikeSavedVpnSettings(envMap);
+                    const proxyCheck = shouldAutoReapplyForProxies(merged, envMap);
+
+                    if (vpnIncomplete || proxyCheck.needsReapply) {
+                        const triggerReason = vpnIncomplete
+                            ? `profile incomplete (${describeVpnProfileGap(envMap)})`
+                            : `proxy out of sync (${proxyCheck.reason})`;
                         console.log(
-                            `[Startup] Gluetun running but profile incomplete (${describeVpnProfileGap(envMap)}). Applying saved GUI config (save + recreate)…`,
+                            `[Startup] Gluetun running but ${triggerReason}. Applying saved GUI config (save + recreate)…`,
                         );
-                        setStartupAutoConnectStatus({ state: 'running', reason: 'engine_running_profile_incomplete' });
+                        setStartupAutoConnectStatus({ state: 'running', reason: triggerReason });
                         await migrateGuiEnvConfigInPlace(merged);
+                        if (String(merged.GUI_AUTO_ENABLE_HTTP_PROXY || '').trim().toLowerCase() === 'on') {
+                            merged.HTTPPROXY = 'on';
+                        }
+                        if (String(merged.GUI_AUTO_ENABLE_SHADOWSOCKS || '').trim().toLowerCase() === 'on') {
+                            merged.SHADOWSOCKS = 'on';
+                        }
                         const prov = String(merged.VPN_SERVICE_PROVIDER || '').toLowerCase();
                         const vpnType = String(merged.VPN_TYPE || '').toLowerCase();
                         const isPia = prov.includes('private internet access');
                         const isWg = vpnType === 'wireguard';
-                        if (isPia && isWg && merged.PIA_USERNAME && merged.PIA_PASSWORD) {
+                        if (vpnIncomplete && isPia && isWg && merged.PIA_USERNAME && merged.PIA_PASSWORD) {
                             const region = selectPiaWireguardRegionFromConfig(merged);
                             const regions = String(merged.PIA_WG_REGIONS || merged.PIA_REGIONS || region || '').trim();
                             if (!region || !regions) {
@@ -3375,6 +3635,12 @@ async function maybeAutostartGluetunOnStartup() {
         );
         setStartupAutoConnectStatus({ state: 'running', reason: 'engine_not_running' });
         await migrateGuiEnvConfigInPlace(merged);
+        if (String(merged.GUI_AUTO_ENABLE_HTTP_PROXY || '').trim().toLowerCase() === 'on') {
+            merged.HTTPPROXY = 'on';
+        }
+        if (String(merged.GUI_AUTO_ENABLE_SHADOWSOCKS || '').trim().toLowerCase() === 'on') {
+            merged.SHADOWSOCKS = 'on';
+        }
         {
             const prov = String(merged.VPN_SERVICE_PROVIDER || '').toLowerCase();
             const vpnType = String(merged.VPN_TYPE || '').toLowerCase();
@@ -3421,6 +3687,7 @@ async function maybeAutostartGluetunOnStartup() {
 }
 
 async function restartGluetunContainerCore() {
+    resetGluetunControlAuthState();
     const containers = await docker.listContainers({ all: true });
     const gluetun = findGluetunEngineContainer(containers);
     if (!gluetun) {
@@ -3579,7 +3846,7 @@ async function checkVPN() {
                 return setTimeout(checkVPN, msFail);
             }
 
-            const ipResult = await execResolvePublicIp(container, vpnTypeMon);
+            const ipResult = await execResolvePublicIp(container, vpnTypeMon, envMap);
             if (ipResult.ok) {
                 monitoringData.publicIp = ipResult.publicIp || 'unknown';
                 monitoringData.connected = true;
@@ -3650,41 +3917,44 @@ async function checkVPN() {
                     console.log(`[Monitor] Port Forwarding Active (file): ${filePort}`);
                 } else {
                     // Secondary: query control server (may be auth protected; treat auth as "skip", not failure).
-                    const getPortCmd = `wget -qO- --timeout=5 http://127.0.0.1:8000/v1/portforward`;
-                    const portExec = await container.exec({ Cmd: ['sh', '-c', getPortCmd], AttachStdout: true, AttachStderr: true });
-                    const portStream = await portExec.start();
-                    const portOutput = await collectExecOutput(portStream);
+                    const authHeader = getGluetunControlAuthHeader(envMap);
+                    if ((gluetunControlRequiresAuth && !authHeader) || gluetunControlAuthFailed) {
+                        pfFailCount = 0;
+                        if (!gluetunControlAuthFailed && gluetunControlRequiresAuth) {
+                            console.log('[Monitor] Port Forwarding check skipped (control server requires auth).');
+                        }
+                    } else {
+                        const getPortCmd = buildControlWgetCmd('http://127.0.0.1:8000/v1/portforward', 5, authHeader);
+                        const portExec = await container.exec({ Cmd: ['sh', '-c', getPortCmd], AttachStdout: true, AttachStderr: true });
+                        const portStream = await portExec.start();
+                        const portOutput = await collectExecOutput(portStream);
 
-                    if (portOutput.includes('"port"')) {
-                        const match = portOutput.match(/"port":([0-9]+)/);
-                        const port = match ? parseInt(match[1], 10) : 0;
-                        if (port > 0) {
-                            monitoringData.port = port;
-                            monitoringData.portForwarding = true;
-                            pfFailCount = 0;
-                            if (lastForwardedPort && lastForwardedPort !== port) {
-                                console.log(`[Monitor] Port changed: ${lastForwardedPort} -> ${port}`);
+                        if (portOutput.includes('"port"')) {
+                            const match = portOutput.match(/"port":([0-9]+)/);
+                            const port = match ? parseInt(match[1], 10) : 0;
+                            if (port > 0) {
+                                monitoringData.port = port;
+                                monitoringData.portForwarding = true;
+                                pfFailCount = 0;
+                                if (lastForwardedPort && lastForwardedPort !== port) {
+                                    console.log(`[Monitor] Port changed: ${lastForwardedPort} -> ${port}`);
+                                }
+                                lastForwardedPort = port;
+                                maybeAutoSyncQbittorrentForwardedPort(port);
+                                console.log(`[Monitor] Port Forwarding Active: ${port}`);
+                            } else {
+                                pfFailCount++;
+                                console.log(`[Monitor] Port Forwarding reported port 0 (${pfFailCount}/${pfFailTh})`);
                             }
-                            lastForwardedPort = port;
-                            maybeAutoSyncQbittorrentForwardedPort(port);
-                            console.log(`[Monitor] Port Forwarding Active: ${port}`);
+                        } else if (isControlAuthError(portOutput)) {
+                            gluetunControlRequiresAuth = true;
+                            if (authHeader) gluetunControlAuthFailed = true;
+                            pfFailCount = 0;
+                            console.log('[Monitor] Port Forwarding check skipped (control server requires auth).');
                         } else {
                             pfFailCount++;
-                            console.log(`[Monitor] Port Forwarding reported port 0 (${pfFailCount}/${pfFailTh})`);
+                            console.log(`[Monitor] Port Forwarding check failed (${pfFailCount}/${pfFailTh})`);
                         }
-                    } else if (
-                        /Authentication Failed/i.test(portOutput) ||
-                        /\bUnauthorized\b/i.test(portOutput) ||
-                        /\bForbidden\b/i.test(portOutput) ||
-                        /\b401\b/.test(portOutput) ||
-                        /requires auth/i.test(portOutput) ||
-                        /authentication/i.test(portOutput)
-                    ) {
-                        pfFailCount = 0;
-                        console.log('[Monitor] Port Forwarding check skipped (control server requires auth).');
-                    } else {
-                        pfFailCount++;
-                        console.log(`[Monitor] Port Forwarding check failed (${pfFailCount}/${pfFailTh})`);
                     }
                 }
             }
@@ -3798,6 +4068,21 @@ app.post('/api/vpn/connectivity-test', authenticateToken, async (req, res) => {
     }
 });
 
+app.get('/api/gluetun-control/genkey', authenticateToken, (req, res) => {
+    const chars = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    const maxByte = 256 - (256 % chars.length); // 232
+    let key = '';
+    while (key.length < 22) {
+        const bytes = crypto.randomBytes(32);
+        for (let i = 0; i < bytes.length && key.length < 22; i++) {
+            if (bytes[i] < maxByte) {
+                key += chars[bytes[i] % chars.length];
+            }
+        }
+    }
+    res.json({ apiKey: key });
+});
+
 app.get('/api/gluetun-control', authenticateToken, async (req, res) => {
     let p = String(req.query.path || '/v1/portforward').trim();
     if (!p.startsWith('/')) p = `/${p}`;
@@ -3814,10 +4099,17 @@ app.get('/api/gluetun-control', authenticateToken, async (req, res) => {
             return res.status(503).json({ error: `Gluetun not running (${inspectData.State.Status})` });
         }
         const innerUrl = `http://127.0.0.1:8000${p}`;
-        const cmd = `wget -qO- --timeout=8 ${JSON.stringify(innerUrl)}`;
+        const envMap = envArrayToMap(inspectData?.Config?.Env);
+        const authHeader = getGluetunControlAuthHeader(envMap);
+        const cmd = buildControlWgetCmd(innerUrl, 8, authHeader);
         const ex = await container.exec({ Cmd: ['sh', '-c', cmd], AttachStdout: true, AttachStderr: true });
         const stream = await ex.start();
         const text = await collectExecOutput(stream, 12000);
+        if (isControlAuthError(text)) {
+            return res.status(401).json({
+                error: 'Gluetun control server returned 401 Unauthorized. Configure an API key in Settings → Proxies & Control → Control Server.',
+            });
+        }
         const looksJson = /^\s*[\[{]/.test(text);
         if (looksJson) {
             try {

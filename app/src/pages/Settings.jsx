@@ -27,19 +27,40 @@ function isGuiWireGuardType(v) {
   return String(v || 'wireguard').trim().toLowerCase() === 'wireguard';
 }
 
+function generateBase58ControlKey(len = 22) {
+  const chars = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const maxByte = 256 - (256 % chars.length); // 232: rejection sampling to eliminate modulo bias
+  let key = '';
+  while (key.length < len) {
+    const arr = new Uint8Array(len - key.length + 8);
+    if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    for (let i = 0; i < arr.length && key.length < len; i++) {
+      if (arr[i] < maxByte) {
+        key += chars[arr[i] % chars.length];
+      }
+    }
+  }
+  return key;
+}
+
 function SettingsSubTabBar({ tabs, active, onActive }) {
   return (
-    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '20px' }}>
+    <div className="settings-subtab-bar" role="tablist">
       {tabs.map((t) => (
         <button
           key={t.id}
           type="button"
-          className={`tab-btn ${active === t.id ? 'active' : ''}`}
+          role="tab"
+          aria-selected={active === t.id}
+          className={`settings-subtab-btn ${active === t.id ? 'active' : ''}`}
           onClick={() => onActive(t.id)}
-          style={{ padding: '10px 14px', fontSize: '13px', borderRadius: '10px' }}
         >
-          <span className="material-icons-round" style={{ fontSize: '18px', verticalAlign: 'middle', marginRight: '6px' }}>{t.icon}</span>
-          {t.label}
+          <span className="material-icons-round subtab-icon">{t.icon}</span>
+          <span>{t.label}</span>
         </button>
       ))}
     </div>
@@ -171,6 +192,51 @@ function parseWireguardConfToGluetunPatch(text) {
   return { ok: true, patch };
 }
 
+const SETTINGS_TAB_CATALOG = [
+  {
+    id: 'general',
+    label: 'VPN & tunnel',
+    icon: 'vpn_key',
+    description: 'Provider, WireGuard, OpenVPN, server locations, keys, and PIA setup',
+    keywords: ['vpn', 'tunnel', 'provider', 'wireguard', 'openvpn', 'pia', 'private internet access', 'mullvad', 'protonvpn', 'surfshark', 'nordvpn', 'airvpn', 'ivpn', 'cyberghost', 'windscribe', 'custom', 'server', 'country', 'region', 'city', 'hostname', 'endpoint', 'port', 'private key', 'public key', 'preshared', 'address', 'addresses', 'mtu', 'dns', 'conf', 'import'],
+  },
+  {
+    id: 'network',
+    label: 'Firewall & ports',
+    icon: 'router',
+    description: 'Firewall killswitch, inbound ports, outbound subnets, LAN routes',
+    keywords: ['firewall', 'port', 'ports', 'inbound', 'outbound', 'subnet', 'subnets', 'lan', 'route', 'routes', 'killswitch', 'iptables', 'interface', 'vpn input', 'input ports', 'vpn_input_ports', 'firewall_vpn_input_ports', 'firewall_outbound_subnets'],
+  },
+  {
+    id: 'dns',
+    label: 'DNS & blocklists',
+    icon: 'dns',
+    description: 'DNS over TLS (DoT), resolvers, blocklists, adblocking, caching',
+    keywords: ['dns', 'nameserver', 'dot', 'dns over tls', 'blocklist', 'blocklists', 'adblock', 'malware', 'surveillance', 'unbound', 'caching', 'keep alive', 'resolver', 'custom providers', 'dns_address', 'dot_providers'],
+  },
+  {
+    id: 'proxies',
+    label: 'Local proxies',
+    icon: 'cell_wifi',
+    description: 'Shadowsocks, HTTP proxy, control server auth, API keys',
+    keywords: ['proxy', 'proxies', 'shadowsocks', 'http proxy', 'socks5', 'control server', 'api key', 'auth', 'listening port', 'password', 'httpproxy', 'shadowsocks_password'],
+  },
+  {
+    id: 'advanced',
+    label: 'Gluetun advanced',
+    icon: 'settings_applications',
+    description: 'Container health checks, image updater, timezone, logging, permissions',
+    keywords: ['advanced', 'health', 'updater', 'version', 'period', 'timezone', 'tz', 'log level', 'puid', 'pgid', 'permissions', 'ownership', 'gluetun', 'health_target_address'],
+  },
+  {
+    id: 'application',
+    label: 'This app',
+    icon: 'widgets',
+    description: 'Theme, notifications, dashboard widgets, backup & restore, integrations',
+    keywords: ['this app', 'ui', 'theme', 'notification', 'notifications', 'widget', 'widgets', 'dashboard', 'qbittorrent', 'sabnzbd', 'backup', 'restore', 'homelab', 'integrations', 'session', 'token', 'auth password'],
+  },
+];
+
 export default function Settings() {
   const location = useLocation();
   const { notify, prefs: notifyPrefs, setPrefs: setNotifyPrefs } = useNotifications();
@@ -191,6 +257,28 @@ export default function Settings() {
   });
   const settingsFormRef = useRef(null);
   const [settingsSearch, setSettingsSearch] = useState('');
+
+  const searchMatchesByTab = useMemo(() => {
+    const q = settingsSearch.trim().toLowerCase();
+    if (!q || q.length < 2) return {};
+    const matches = {};
+    for (const tab of SETTINGS_TAB_CATALOG) {
+      let count = 0;
+      if (tab.label.toLowerCase().includes(q) || tab.description.toLowerCase().includes(q)) {
+        count += 2;
+      }
+      for (const kw of tab.keywords) {
+        if (kw.includes(q)) {
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        matches[tab.id] = count;
+      }
+    }
+    return matches;
+  }, [settingsSearch]);
+
   const [saveDiffModal, setSaveDiffModal] = useState({
     open: false,
     changes: [],
@@ -510,6 +598,11 @@ export default function Settings() {
     if (!st || (!st.settingsTab && !st.scrollTo)) return;
     if (st.settingsTab) setActiveTab(st.settingsTab);
     if (st.settingsAppSub) setAppSubTab(st.settingsAppSub);
+    if (st.generalSubTab) setGeneralSubTab(st.generalSubTab);
+    if (st.dnsSubTab) setDnsSubTab(st.dnsSubTab);
+    if (st.networkSubTab) setNetworkSubTab(st.networkSubTab);
+    if (st.proxiesSubTab) setProxiesSubTab(st.proxiesSubTab);
+    if (st.advancedSubTab) setAdvancedSubTab(st.advancedSubTab);
     if (st.scrollTo === 'network-monitor') setAppSubTab('monitoring');
     if (st.scrollTo === 'dashboard-widgets') setAppSubTab('dashboard');
     if (st.scrollTo) {
@@ -518,6 +611,19 @@ export default function Settings() {
       });
     }
   }, [location.state, location.key]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!saving && !lifecycleBusy) {
+          settingsFormRef.current?.requestSubmit();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, lifecycleBusy]);
 
   useEffect(() => {
     const sameDash = (a, b) => [...a.hidden].sort().join(',') === [...b.hidden].sort().join(',')
@@ -578,7 +684,7 @@ export default function Settings() {
       const t = (el.textContent || '').toLowerCase();
       el.style.display = !q || t.includes(q) ? '' : 'none';
     });
-  }, [settingsSearch, activeTab]);
+  }, [settingsSearch, activeTab, generalSubTab, dnsSubTab, networkSubTab, proxiesSubTab, advancedSubTab, appSubTab]);
 
   // PIA WireGuard state
   const [piaUsername, setPiaUsername] = useState('');
@@ -1005,6 +1111,18 @@ export default function Settings() {
   const handleChange = (e, afterChange) => {
     const value = e.target.type === 'checkbox' ? (e.target.checked ? 'on' : 'off') : e.target.value;
     const newConfig = { ...config, [e.target.name]: value };
+    if (e.target.name === 'GUI_AUTO_ENABLE_HTTP_PROXY' && value === 'on') {
+      newConfig.HTTPPROXY = 'on';
+    }
+    if (e.target.name === 'HTTPPROXY' && value === 'off') {
+      newConfig.GUI_AUTO_ENABLE_HTTP_PROXY = 'off';
+    }
+    if (e.target.name === 'GUI_AUTO_ENABLE_SHADOWSOCKS' && value === 'on') {
+      newConfig.SHADOWSOCKS = 'on';
+    }
+    if (e.target.name === 'SHADOWSOCKS' && value === 'off') {
+      newConfig.GUI_AUTO_ENABLE_SHADOWSOCKS = 'off';
+    }
     setConfig(newConfig);
     if (afterChange) afterChange(newConfig);
   };
@@ -1200,6 +1318,116 @@ export default function Settings() {
     setTimeout(() => setMessage(null), 3000);
   };
 
+  const controlAuthMode = useMemo(() => {
+    const rawRole = config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE;
+    if (rawRole) {
+      try {
+        const roleStr = String(rawRole).trim().replace(/^['"]|['"]$/g, '');
+        const parsed = JSON.parse(roleStr);
+        if (parsed.auth === 'none') return 'none';
+        if (parsed.auth === 'apikey') return 'apikey';
+        return 'custom';
+      } catch {
+        return 'custom';
+      }
+    }
+    if (config.GLUETUN_CONTROL_SERVER_API_KEY) return 'apikey';
+    return 'apikey';
+  }, [config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE, config.GLUETUN_CONTROL_SERVER_API_KEY]);
+
+  const handleControlAuthModeChange = (e) => {
+    const mode = e.target.value;
+    if (mode === 'apikey') {
+      const key = config.GLUETUN_CONTROL_SERVER_API_KEY || generateBase58ControlKey(22);
+      setConfig((prev) => ({
+        ...prev,
+        GLUETUN_CONTROL_SERVER_API_KEY: key,
+        HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: JSON.stringify({ auth: 'apikey', apikey: key }),
+      }));
+    } else if (mode === 'none') {
+      setConfig((prev) => ({
+        ...prev,
+        GLUETUN_CONTROL_SERVER_API_KEY: '',
+        HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: JSON.stringify({ auth: 'none' }),
+      }));
+    } else {
+      // mode === 'custom'
+      setConfig((prev) => {
+        let initialCustom = '{"auth":"basic","username":"gluetun","password":"changeme"}';
+        try {
+          const roleStr = String(prev.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE || '').trim().replace(/^['"]|['"]$/g, '');
+          const parsed = JSON.parse(roleStr);
+          if (parsed && parsed.auth && parsed.auth !== 'apikey' && parsed.auth !== 'none') {
+            initialCustom = prev.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE;
+          }
+        } catch {
+          if (prev.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE && prev.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE.trim()) {
+            initialCustom = prev.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE;
+          }
+        }
+        return {
+          ...prev,
+          GLUETUN_CONTROL_SERVER_API_KEY: '',
+          HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: initialCustom,
+        };
+      });
+    }
+  };
+
+  const handleGenerateControlApiKey = () => {
+    const key = generateBase58ControlKey(22);
+    setConfig((prev) => ({
+      ...prev,
+      GLUETUN_CONTROL_SERVER_API_KEY: key,
+      HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: JSON.stringify({ auth: 'apikey', apikey: key }),
+    }));
+    notify({
+      level: 'success',
+      title: 'Control API Key generated',
+      message: `Generated 22-character key: ${key}. Review and Save All Changes to apply.`,
+      source: 'settings',
+      dedupeKey: 'control_api_key_gen',
+    });
+  };
+
+  const handleGenerateAndApplyControlApiKey = async (e) => {
+    e?.preventDefault?.();
+    const key = generateBase58ControlKey(22);
+    const updated = {
+      ...config,
+      GLUETUN_CONTROL_SERVER_API_KEY: key,
+      HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: JSON.stringify({ auth: 'apikey', apikey: key }),
+    };
+    setConfig(updated);
+    notify({
+      level: 'info',
+      title: 'Applying API Key',
+      message: 'Opening save preview for container recreation with new control server API key…',
+      source: 'settings',
+      dedupeKey: 'control_api_key_apply',
+    });
+    setSaving(true);
+    try {
+      const saveData = buildSaveData(updated);
+      const token = localStorage.getItem('token');
+      const previewRes = await fetch('/api/config/preview-diff', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify(saveData),
+      });
+      const preview = await previewRes.json().catch(() => ({}));
+      if (!previewRes.ok) throw new Error(preview.error || `Could not preview configuration (${previewRes.status})`);
+      setSaveDiffModal({ open: true, changes: preview.changes || [], pending: saveData, runVpnProbeAfter: true });
+    } catch (err) {
+      notify({ level: 'error', title: 'Apply failed', message: err.message, source: 'settings', dedupeKey: 'control_key_apply_fail' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const downloadConfigExport = async (redact) => {
     try {
       const token = localStorage.getItem('token');
@@ -1308,43 +1536,85 @@ export default function Settings() {
         </div>
       )}
 
-      <div className="settings-search-bar glass-panel" style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-        <span className="material-icons-round" style={{ color: 'var(--text-secondary)' }}>search</span>
-        <input
-          type="search"
-          className="text-input"
-          placeholder="Filter fields on this tab (labels & values)…"
-          value={settingsSearch}
-          onChange={(e) => setSettingsSearch(e.target.value)}
-          style={{ flex: 1, minWidth: '200px', margin: 0 }}
-          aria-label="Filter settings"
-        />
+      <div className="settings-search-bar glass-panel" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+          <span className="material-icons-round" style={{ color: 'var(--accent-primary)', fontSize: '22px' }}>search</span>
+          <input
+            type="search"
+            className="text-input"
+            placeholder="Search settings, variables, providers (across all tabs)…"
+            value={settingsSearch}
+            onChange={(e) => setSettingsSearch(e.target.value)}
+            style={{ flex: 1, minWidth: '220px', margin: 0, fontSize: '14px' }}
+            aria-label="Search settings across all tabs"
+          />
+          {settingsSearch.trim() && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setSettingsSearch('')}
+              style={{ padding: '6px 14px', fontSize: '13px' }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
         {settingsSearch.trim() && (
-          <button type="button" className="btn" onClick={() => setSettingsSearch('')} style={{ padding: '6px 12px', fontSize: '13px' }}>
-            Clear
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px', paddingTop: '4px', borderTop: '1px solid var(--glass-border)' }}>
+            <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>Matching tabs:</span>
+            {SETTINGS_TAB_CATALOG.filter((t) => searchMatchesByTab[t.id]).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                style={{
+                  cursor: 'pointer',
+                  border: activeTab === t.id ? '1px solid var(--accent-primary)' : '1px solid var(--glass-border)',
+                  background: activeTab === t.id ? 'rgba(59, 130, 246, 0.25)' : 'var(--surface-2)',
+                  color: activeTab === t.id ? 'var(--accent-primary)' : 'var(--text-primary)',
+                  padding: '3px 10px',
+                  borderRadius: '12px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <span className="material-icons-round" style={{ fontSize: '14px' }}>{t.icon}</span>
+                {t.label}
+              </button>
+            ))}
+            {Object.keys(searchMatchesByTab).length === 0 && (
+              <span style={{ color: 'var(--text-secondary)', fontStyle: 'italic' }}>
+                Searching current tab form fields...
+              </span>
+            )}
+          </div>
         )}
       </div>
 
-      <div className="tabs-container">
-        <button className={`tab-btn ${activeTab === 'general' ? 'active' : ''}`} onClick={() => setActiveTab('general')}>
-          <span className="material-icons-round">vpn_key</span> VPN &amp; tunnel
-        </button>
-        <button className={`tab-btn ${activeTab === 'network' ? 'active' : ''}`} onClick={() => setActiveTab('network')}>
-          <span className="material-icons-round">router</span> Firewall &amp; ports
-        </button>
-        <button className={`tab-btn ${activeTab === 'dns' ? 'active' : ''}`} onClick={() => setActiveTab('dns')}>
-          <span className="material-icons-round">dns</span> DNS &amp; blocklists
-        </button>
-        <button className={`tab-btn ${activeTab === 'proxies' ? 'active' : ''}`} onClick={() => setActiveTab('proxies')}>
-          <span className="material-icons-round">cell_wifi</span> Local proxies
-        </button>
-        <button className={`tab-btn ${activeTab === 'advanced' ? 'active' : ''}`} onClick={() => setActiveTab('advanced')}>
-          <span className="material-icons-round">settings_applications</span> Gluetun advanced
-        </button>
-        <button className={`tab-btn ${activeTab === 'application' ? 'active' : ''}`} onClick={() => setActiveTab('application')}>
-          <span className="material-icons-round">widgets</span> This app
-        </button>
+      <div className="tabs-container settings-tabs-grid" role="tablist">
+        {SETTINGS_TAB_CATALOG.map((tab) => {
+          const isMatched = !!searchMatchesByTab[tab.id];
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              className={`tab-btn ${activeTab === tab.id ? 'active' : ''} ${isMatched ? 'tab-btn--matched' : ''}`}
+              onClick={() => setActiveTab(tab.id)}
+              title={tab.description}
+            >
+              <span className="material-icons-round">{tab.icon}</span>
+              {tab.label}
+              {isMatched && <span className="tab-match-pill">match</span>}
+            </button>
+          );
+        })}
       </div>
 
       <div className="glass-panel" style={{ padding: '32px' }}>
@@ -1352,9 +1622,12 @@ export default function Settings() {
 
           {activeTab === 'general' && (
             <>
-              <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.55 }}>
-                <strong style={{ fontWeight: 600 }}>Basics</strong> sets provider and VPN type. <strong style={{ fontWeight: 600 }}>Connection</strong> is for every provider: credentials (when needed), server filters backed by Gluetun&apos;s server data, and WireGuard or OpenVPN fields. <strong style={{ fontWeight: 600 }}>Private Internet Access</strong> swaps in extra helpers (live region list, keys, port forwarding); others use the same fetch-and-filter flow and forms (e.g. Import WireGuard .conf when your provider gives a client file).
-              </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">vpn_key</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>VPN &amp; Tunnel:</strong> Configure your VPN provider, WireGuard or OpenVPN protocols, server filters, credentials, and PIA features.
+                </div>
+              </div>
               <SettingsSubTabBar
                 active={generalSubTab}
                 onActive={setGeneralSubTab}
@@ -1830,8 +2103,8 @@ export default function Settings() {
                         </div>
                         <div className="form-group">
                           <label>Version</label>
-                          <select name="OPENVPN_VERSION" value={config.OPENVPN_VERSION || '2.6'} onChange={handleChange} className="select-input">
-                            <option value="2.6">2.6</option>
+                          <select name="OPENVPN_VERSION" value={config.OPENVPN_VERSION === '2.5' ? '2.5' : '2.7'} onChange={handleChange} className="select-input">
+                            <option value="2.7">2.7</option>
                             <option value="2.5">2.5</option>
                           </select>
                         </div>
@@ -2072,8 +2345,8 @@ export default function Settings() {
                     </div>
                     <div className="form-group">
                       <label>Version</label>
-                      <select name="OPENVPN_VERSION" value={config.OPENVPN_VERSION || '2.6'} onChange={handleChange} className="select-input">
-                        <option value="2.6">2.6</option>
+                      <select name="OPENVPN_VERSION" value={config.OPENVPN_VERSION === '2.5' ? '2.5' : '2.7'} onChange={handleChange} className="select-input">
+                        <option value="2.7">2.7</option>
                         <option value="2.5">2.5</option>
                       </select>
                     </div>
@@ -2171,9 +2444,12 @@ export default function Settings() {
 
           {activeTab === 'dns' && (
             <>
-              <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.55 }}>
-                Resolver and blocklist settings run inside Gluetun. Public IP logging lives under <strong style={{ fontWeight: 600 }}>Gluetun advanced</strong> → <strong style={{ fontWeight: 600 }}>System &amp; identity</strong>.
-              </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">dns</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>DNS &amp; Content Filtering:</strong> Upstream DNS resolvers, DNS-over-TLS (DoT) encryption, blocklists, and Unbound caching settings.
+                </div>
+              </div>
               <SettingsSubTabBar
                 active={dnsSubTab}
                 onActive={setDnsSubTab}
@@ -2291,17 +2567,6 @@ export default function Settings() {
 
               <div className="toggle-switch-container">
                 <div className="toggle-info">
-                  <strong style={{ fontSize: '15px' }}>Block Surveillance</strong>
-                  <span>Block surveillance and tracking requests</span>
-                </div>
-                <label className="switch">
-                  <input type="checkbox" name="BLOCK_SURVEILLANCE" checked={config.BLOCK_SURVEILLANCE === 'on'} onChange={handleChange} />
-                  <span className="slider"></span>
-                </label>
-              </div>
-
-              <div className="toggle-switch-container">
-                <div className="toggle-info">
                   <strong style={{ fontSize: '15px' }}>Block Ads</strong>
                   <span>Block well-known advertising networks</span>
                 </div>
@@ -2317,9 +2582,12 @@ export default function Settings() {
 
           {activeTab === 'network' && (
             <>
-              <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.55 }}>
-                Firewall rules control what can reach the container; port forwarding is for inbound services through the VPN when your provider supports it.
-              </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">security</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>Firewall &amp; Port Rules:</strong> Killswitch protection, LAN outbound subnets, and VPN inbound port forwarding rules.
+                </div>
+              </div>
               <SettingsSubTabBar
                 active={networkSubTab}
                 onActive={setNetworkSubTab}
@@ -2449,15 +2717,19 @@ export default function Settings() {
 
           {activeTab === 'proxies' && (
             <>
-              <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.55 }}>
-                Optional HTTP and Shadowsocks listeners on the Gluetun container so LAN clients can use the VPN without full-tunnel routing.
-              </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">cell_wifi</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>Built-in Proxies &amp; Control Server:</strong> Shadowsocks, HTTP proxy servers, and Gluetun Control API authentication.
+                </div>
+              </div>
               <SettingsSubTabBar
                 active={proxiesSubTab}
                 onActive={setProxiesSubTab}
                 tabs={[
                   { id: 'shadowsocks', label: 'Shadowsocks', icon: 'vpn_lock' },
                   { id: 'http', label: 'HTTP proxy', icon: 'public' },
+                  { id: 'control', label: 'Control server', icon: 'admin_panel_settings' },
                 ]}
               />
               {proxiesSubTab === 'shadowsocks' && (
@@ -2481,6 +2753,17 @@ export default function Settings() {
                 </div>
                 <label className="switch">
                   <input type="checkbox" name="SHADOWSOCKS" checked={config.SHADOWSOCKS === 'on'} onChange={handleChange} />
+                  <span className="slider"></span>
+                </label>
+              </div>
+
+              <div className="toggle-switch-container" style={{ padding: '16px', background: 'var(--surface-2)', borderRadius: '12px', border: '1px solid var(--glass-border)', marginBottom: '16px' }}>
+                <div className="toggle-info">
+                  <strong style={{ fontSize: '15px' }}>Auto Turn On on Startup / Rebuild</strong>
+                  <span style={{ color: 'var(--text-secondary)' }}>Ensure Shadowsocks proxy is automatically turned on and enforced after reboot, rebuild, or repull</span>
+                </div>
+                <label className="switch">
+                  <input type="checkbox" name="GUI_AUTO_ENABLE_SHADOWSOCKS" checked={config.GUI_AUTO_ENABLE_SHADOWSOCKS === 'on'} onChange={handleChange} />
                   <span className="slider"></span>
                 </label>
               </div>
@@ -2536,6 +2819,17 @@ export default function Settings() {
                 </label>
               </div>
 
+              <div className="toggle-switch-container" style={{ padding: '16px', background: 'var(--surface-2)', borderRadius: '12px', border: '1px solid var(--glass-border)', marginBottom: '16px' }}>
+                <div className="toggle-info">
+                  <strong style={{ fontSize: '15px' }}>Auto Turn On on Startup / Rebuild</strong>
+                  <span style={{ color: 'var(--text-secondary)' }}>Ensure HTTP proxy is automatically turned on and enforced after reboot, rebuild, or repull</span>
+                </div>
+                <label className="switch">
+                  <input type="checkbox" name="GUI_AUTO_ENABLE_HTTP_PROXY" checked={config.GUI_AUTO_ENABLE_HTTP_PROXY === 'on'} onChange={handleChange} />
+                  <span className="slider"></span>
+                </label>
+              </div>
+
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
                 <div className="form-group">
                   <label>Username (Optional)</label>
@@ -2576,14 +2870,125 @@ export default function Settings() {
               </div>
               </>
               )}
+
+              {proxiesSubTab === 'control' && (
+              <>
+              <div style={{ padding: '16px', borderRadius: '8px', background: 'rgba(59, 130, 246, 0.1)', border: '1px solid var(--glass-highlight)', marginBottom: '16px' }}>
+                <p style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0, fontSize: '13px', lineHeight: 1.55 }}>
+                  <span className="material-icons-round" style={{ color: 'var(--accent-primary)' }}>admin_panel_settings</span>
+                  Gluetun runs an internal HTTP control server on port 8000. In Gluetun v3.39.1+, all routes require authentication. Configuring an API key allows this GUI to query container status and public IP without triggering 401 Unauthorized errors in Gluetun&apos;s logs.
+                </p>
+              </div>
+
+              <h3 style={{ fontSize: '18px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px', marginTop: '12px' }}>
+                <span className="material-icons-round" style={{ color: 'var(--accent-primary)' }}>key</span>
+                Control Server Authentication (Port 8000)
+              </h3>
+
+              <div className="form-group" style={{ marginTop: '16px' }}>
+                <label>Authentication Mode</label>
+                <select
+                  value={controlAuthMode}
+                  onChange={handleControlAuthModeChange}
+                  className="select-input"
+                >
+                  <option value="apikey">API Key (Recommended - Option B)</option>
+                  <option value="none">No Authentication (auth: none)</option>
+                  <option value="custom">Custom Role JSON</option>
+                </select>
+              </div>
+
+              {controlAuthMode === 'apikey' && (
+                <div className="form-group" style={{ marginTop: '16px' }}>
+                  <label>Control Server API Key</label>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      type="text"
+                      name="GLUETUN_CONTROL_SERVER_API_KEY"
+                      value={config.GLUETUN_CONTROL_SERVER_API_KEY || ''}
+                      onChange={(e) => {
+                        const k = e.target.value.trim();
+                        setConfig((prev) => ({
+                          ...prev,
+                          GLUETUN_CONTROL_SERVER_API_KEY: k,
+                          HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: k ? JSON.stringify({ auth: 'apikey', apikey: k }) : '',
+                        }));
+                      }}
+                      className="text-input"
+                      style={{ flex: 1, minWidth: '240px', fontFamily: 'monospace' }}
+                      placeholder="e.g. 22-character base58 API key"
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={handleGenerateControlApiKey}
+                      title="Generate a new secure 22-character Base58 API key"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <span className="material-icons-round">autorenew</span>
+                      Generate Key
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleGenerateAndApplyControlApiKey}
+                      disabled={saving || lifecycleBusy}
+                      title="Generate a new key, update configuration, and recreate container immediately"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <span className="material-icons-round">bolt</span>
+                      Generate &amp; Apply
+                    </button>
+                  </div>
+                  <span style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', display: 'block' }}>
+                    Gluetun uses 22-character Base58 keys (compatible with <code style={{ fontSize: '11px', background: 'var(--code-bg)', padding: '2px 4px', borderRadius: '3px' }}>gluetun genkey</code>). Both Gluetun and this GUI will use this key.
+                  </span>
+                </div>
+              )}
+
+              {controlAuthMode === 'custom' && (
+                <div className="form-group" style={{ marginTop: '16px' }}>
+                  <label>HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE (Raw JSON)</label>
+                  <input
+                    type="text"
+                    name="HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE"
+                    value={config.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE || ''}
+                    onChange={handleChange}
+                    className="text-input"
+                    style={{ fontFamily: 'monospace' }}
+                    placeholder='{"auth":"apikey","apikey":"mykey"}'
+                  />
+                </div>
+              )}
+
+              <div className="toggle-switch-container" style={{ padding: '16px', background: 'var(--surface-2)', borderRadius: '12px', border: '1px solid var(--glass-border)', marginTop: '20px' }}>
+                <div className="toggle-info">
+                  <strong style={{ fontSize: '15px' }}>Control Server Access Logs</strong>
+                  <span>Log every HTTP control server request in the Gluetun container log (HTTP_CONTROL_SERVER_LOG)</span>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    name="HTTP_CONTROL_SERVER_LOG"
+                    checked={config.HTTP_CONTROL_SERVER_LOG !== 'off'}
+                    onChange={(e) => setConfig((prev) => ({ ...prev, HTTP_CONTROL_SERVER_LOG: e.target.checked ? 'on' : 'off' }))}
+                  />
+                  <span className="slider"></span>
+                </label>
+              </div>
+              </>
+              )}
             </>
           )}
 
           {activeTab === 'application' && (
             <>
-              <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.55 }}>
-                GUI-only settings live in <code style={{ fontSize: '12px', background: 'var(--code-bg)', padding: '2px 6px', borderRadius: '4px' }}>gui-config.env</code> (saved with <strong style={{ fontWeight: 600 }}>Save All Changes</strong>) unless noted as browser-only. Pick a subtab below.
-              </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">widgets</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>Gluetun GUI Preferences:</strong> Themes, dashboard widgets, homelab integrations (qBittorrent, SABnzbd), notifications, and backup &amp; restore.
+                </div>
+              </div>
               <SettingsSubTabBar
                 active={appSubTab}
                 onActive={setAppSubTab}
@@ -3660,11 +4065,11 @@ export default function Settings() {
 
           {activeTab === 'advanced' && (
             <>
-              <div style={{ padding: '16px', borderRadius: '8px', background: 'rgba(59, 130, 246, 0.1)', border: '1px solid var(--glass-highlight)', marginBottom: '16px' }}>
-                <p style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
-                  <span className="material-icons-round" style={{ color: 'var(--accent-primary)' }}>warning</span>
-                  Low-level Gluetun container options. GUI-only preferences are under <strong style={{ fontWeight: 600 }}>This app</strong> (subtabs: Monitoring, Security, …).
-                </p>
+              <div className="settings-tab-intro">
+                <span className="material-icons-round intro-icon">settings_applications</span>
+                <div>
+                  <strong style={{ color: 'var(--text-primary)' }}>Low-level Gluetun Engine:</strong> Logging verbosity, container health probes, server list updaters, timezone, and permissions.
+                </div>
               </div>
 
               <SettingsSubTabBar

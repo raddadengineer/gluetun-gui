@@ -125,7 +125,7 @@ Background **`checkVPN`** (starts after a short delay):
 1. Resolves the **engine** container (not the GUI container).
 2. **Warm-up**: no connectivity failure counted while container age &lt; **120s** for **OpenVPN**, **25s** for **WireGuard** (tunnel/DNS/TLS need time).
 3. **Public IP / connectivity** via **`execResolvePublicIp`** inside the container:
-   - `http://127.0.0.1:8000/v1/publicip/ip` (Gluetun control server),
+   - `http://127.0.0.1:8000/v1/publicip/ip` (Gluetun control server; supports auth headers or automatically skips if auth is enabled without credentials to prevent 401 log spam),
    - then `https://api.ipify.org?format=json`,
    - then plain **HTTP** `ipv4.icanhazip.com` or `checkip.amazonaws.com` (helps during OpenVPN bring-up when HTTPS is flaky).
 4. Docker **`exec`** stdout is **demuxed** (multiplexed stream) before parsing JSON/text.

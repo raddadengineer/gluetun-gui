@@ -1,9 +1,12 @@
 import { BrowserRouter, Routes, Route, Navigate, Outlet } from 'react-router-dom';
-import { Component } from 'react';
+import { Component, useState, useEffect } from 'react';
 import Sidebar from './components/Sidebar';
+import Topbar from './components/Topbar';
+import CommandPalette from './components/CommandPalette';
 import { ToastProvider } from './contexts/ToastContext';
 import { NotificationsProvider } from './contexts/NotificationsContext';
 import { ThemeProvider } from './contexts/ThemeContext';
+import { VpnStatusProvider } from './contexts/VpnStatusContext';
 import Dashboard from './pages/Dashboard';
 import Logs from './pages/Logs';
 import Settings from './pages/Settings';
@@ -11,20 +14,8 @@ import Login from './pages/Login';
 import Network from './pages/Network';
 import About from './pages/About';
 
-// ── API fetch utility ─────────────────────────────────────────────────────
-// Use this instead of bare fetch() for all API calls so that 401/403
-// responses cleanly log the user out without monkey-patching window.fetch.
-export async function apiFetch(url, options = {}) {
-  const token = localStorage.getItem('token');
-  const headers = { ...options.headers };
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-  const response = await fetch(url, { ...options, headers });
-  if ((response.status === 401 || response.status === 403) && localStorage.getItem('token')) {
-    localStorage.removeItem('token');
-    window.location.href = '/login';
-  }
-  return response;
-}
+
+
 
 // ── JWT expiry check ─────────────────────────────────────────────────────
 function isTokenValid(token) {
@@ -86,18 +77,76 @@ const ProtectedRoute = ({ children }) => {
   return children;
 };
 
-const Layout = () => (
-  <ProtectedRoute>
-    <div className="layout" style={{ display: 'flex', alignItems: 'stretch', width: '100%', minHeight: '100vh' }}>
-      <Sidebar />
-      <main className="main-content">
-        <ErrorBoundary>
-          <Outlet />
-        </ErrorBoundary>
-      </main>
-    </div>
-  </ProtectedRoute>
-);
+const NARROW_MAX = 900;
+const DESKTOP_COLLAPSED_KEY = 'gluetun_gui_sidebar_collapsed_desktop';
+
+function useIsNarrow() {
+  const [narrow, setNarrow] = useState(
+    () => (typeof window !== 'undefined' ? window.matchMedia(`(max-width: ${NARROW_MAX}px)`).matches : false),
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia(`(max-width: ${NARROW_MAX}px)`);
+    const onChange = () => setNarrow(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return narrow;
+}
+
+const Layout = () => {
+  const isNarrow = useIsNarrow();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [desktopCollapsed, setDesktopCollapsed] = useState(
+    () => (typeof window !== 'undefined' ? localStorage.getItem(DESKTOP_COLLAPSED_KEY) === '1' : false),
+  );
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  return (
+    <ProtectedRoute>
+      <VpnStatusProvider>
+        <div className="layout" style={{ display: 'flex', alignItems: 'stretch', width: '100%', minHeight: '100vh' }}>
+          <Sidebar
+            isNarrow={isNarrow}
+            mobileOpen={mobileOpen}
+            setMobileOpen={setMobileOpen}
+            desktopCollapsed={desktopCollapsed}
+            setDesktopCollapsed={setDesktopCollapsed}
+          />
+          <div className="app-main-wrapper" style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: '100vh' }}>
+            <Topbar
+              isNarrow={isNarrow}
+              desktopCollapsed={desktopCollapsed}
+              onToggleMobileNav={() => setMobileOpen((o) => !o)}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            />
+            <main className="main-content" style={{ flex: 1, minWidth: 0 }}>
+              <ErrorBoundary>
+                <Outlet />
+              </ErrorBoundary>
+            </main>
+          </div>
+          {commandPaletteOpen && (
+            <CommandPalette onClose={() => setCommandPaletteOpen(false)} />
+          )}
+        </div>
+      </VpnStatusProvider>
+    </ProtectedRoute>
+  );
+};
 
 function App() {
   return (

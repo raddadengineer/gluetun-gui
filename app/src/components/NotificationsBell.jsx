@@ -24,7 +24,6 @@ export default function NotificationsBell() {
   const { items, unreadCount, isOpen, setIsOpen, markAllRead, clearAll, markRead } = useNotifications();
   const ref = useRef(null);
   const panelRef = useRef(null);
-  const [side, setSide] = useState('right'); // 'right' | 'left'
   const [panelStyle, setPanelStyle] = useState(null);
 
   useEffect(() => {
@@ -43,59 +42,33 @@ export default function NotificationsBell() {
 
   useEffect(() => {
     if (!isOpen) return;
-    const decide = () => {
-      const el = ref.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const panelW = 360;
-      const gap = 12;
-      const wouldOverflowRight = rect.right + gap + panelW > window.innerWidth - 8;
-      const wouldOverflowLeft = rect.left - gap - panelW < 8;
-      if (wouldOverflowRight && !wouldOverflowLeft) setSide('left');
-      else setSide('right');
-    };
-    decide();
-    window.addEventListener('resize', decide);
-    return () => window.removeEventListener('resize', decide);
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
     const place = () => {
       const anchor = ref.current;
       const panel = panelRef.current;
       if (!anchor || !panel) return;
       const rect = anchor.getBoundingClientRect();
       const pRect = panel.getBoundingClientRect();
-      const gap = 12;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const w = Math.min(pRect.width || 360, vw - 16);
-      const h = Math.min(pRect.height || 320, vh - 16);
+      const h = Math.min(pRect.height || 360, vh - 16);
 
-      const leftWanted = rect.right + gap;
-      const rightWanted = vw - rect.left + gap;
-
-      const left = side === 'right' ? Math.min(leftWanted, vw - w - 8) : null;
-      const right = side === 'left' ? Math.min(rightWanted, vw - w - 8) : null;
-
-      const topWanted = rect.bottom - h;
-      const top = Math.max(8, Math.min(topWanted, vh - h - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 8, vh - h - 8));
+      const rightWanted = vw - rect.right;
+      const right = Math.max(8, Math.min(rightWanted, vw - w - 8));
 
       setPanelStyle({
         position: 'fixed',
         top,
-        left,
         right,
         width: w,
         zIndex: 20000,
       });
     };
-    // Place after the panel has rendered/measured.
     requestAnimationFrame(place);
     window.addEventListener('resize', place);
     return () => window.removeEventListener('resize', place);
-  }, [isOpen, side]);
+  }, [isOpen]);
 
   const latest = useMemo(() => [...items].reverse().slice(0, 20), [items]);
 
@@ -103,29 +76,16 @@ export default function NotificationsBell() {
     <div ref={ref} style={{ position: 'relative' }}>
       <button
         type="button"
-        className="nav-item"
-        style={{ width: '100%', justifyContent: 'flex-start', background: 'transparent', position: 'relative' }}
+        className="topbar-btn notif-bell-btn"
+        style={{ position: 'relative' }}
         onClick={() => setIsOpen(!isOpen)}
-        title="Notifications"
+        title={unreadCount > 0 ? `${unreadCount} unread notification${unreadCount > 1 ? 's' : ''}` : 'Notifications'}
+        aria-label="Notifications"
       >
-        <span className="material-icons-round">notifications</span>
-        Notifications
+        <span className="material-icons-round" style={{ fontSize: '19px' }}>notifications</span>
         {unreadCount > 0 && (
-          <span style={{
-            marginLeft: 'auto',
-            minWidth: '20px',
-            height: '20px',
-            padding: '0 6px',
-            borderRadius: '999px',
-            background: 'rgba(59,130,246,0.25)',
-            border: '1px solid rgba(59,130,246,0.35)',
-            color: 'var(--text-primary)',
-            fontSize: '12px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}>
-            {unreadCount}
+          <span className="topbar-badge">
+            {unreadCount > 9 ? '9+' : unreadCount}
           </span>
         )}
       </button>
@@ -134,7 +94,7 @@ export default function NotificationsBell() {
         <div
           ref={panelRef}
           className="notif-panel custom-scrollbar"
-          style={panelStyle || { position: 'fixed', right: 8, bottom: 8, zIndex: 20000 }}
+          style={panelStyle || { position: 'fixed', right: 8, top: 56, zIndex: 20000, opacity: 0 }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
             <strong style={{ fontSize: '14px' }}>Notifications</strong>

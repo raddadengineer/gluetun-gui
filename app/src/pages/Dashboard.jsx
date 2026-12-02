@@ -3,8 +3,10 @@ import { Link, useNavigate } from 'react-router-dom';
 import ReactGridLayout, { WidthProvider } from 'react-grid-layout/legacy';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
+import { formatDistanceToNow } from 'date-fns';
 import { useNotifications } from '../contexts/NotificationsContext';
 import { useToast } from '../contexts/ToastContext';
+import { useVpnStatus } from '../contexts/VpnStatusContext';
 import { useDashboardWidgets } from '../hooks/useDashboardWidgets';
 import {
   ConnectionStatusWidget,
@@ -34,8 +36,21 @@ export default function Dashboard() {
     setLayoutEditMode,
     persistAndLockLayout,
   } = useDashboardWidgets();
-  const [status, setStatus] = useState(null);
-  const [loading, setLoading] = useState(true);
+
+  const {
+    status,
+    loading,
+    refreshStatus,
+    restartEngine,
+    isConnected,
+    lifecycleBusy,
+    publicIp,
+    locationLabel,
+    provider,
+    vpnType,
+  } = useVpnStatus();
+
+  const [actionLoading, setActionLoading] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [vpnTestBusy, setVpnTestBusy] = useState(false);
   const [piaMonitoring, setPiaMonitoring] = useState(null);
@@ -45,8 +60,18 @@ export default function Dashboard() {
   const piaMonitorNotifySig = useRef('');
   const pollAbortRef = useRef(null);
 
-  const lifecycleBusy = status?.lifecycle?.busy === true;
-  const actionBusy = loading || lifecycleBusy;
+  const actionBusy = loading || lifecycleBusy || actionLoading;
+
+  const safeUptime = (startedAt) => {
+    if (!startedAt) return null;
+    try {
+      const d = new Date(startedAt);
+      if (isNaN(d.getTime())) return null;
+      return formatDistanceToNow(d);
+    } catch {
+      return null;
+    }
+  };
 
   const formatBytes = (bytes, decimals = 1) => {
     if (!+bytes) return '0 B';
@@ -56,36 +81,6 @@ export default function Dashboard() {
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
   };
-
-  const fetchStatus = useCallback(async (signal) => {
-    try {
-      const token = localStorage.getItem('token');
-      const res = await fetch('/api/status', {
-        headers: { 'Authorization': `Bearer ${token}` },
-        signal,
-      });
-      if (signal?.aborted) return;
-      if (res.ok) {
-        const data = await res.json();
-        const envMap = {};
-        if (data.env) {
-          data.env.forEach(e => {
-            const [k, v] = e.split('=');
-            envMap[k] = v;
-          });
-        }
-        data.parsedEnv = envMap;
-        setStatus(data);
-      } else {
-        setStatus({ error: true });
-      }
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
-      setStatus({ error: true });
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, []);
 
   const fetchMetrics = useCallback(async (signal) => {
     try {
@@ -209,22 +204,19 @@ export default function Dashboard() {
     pollAbortRef.current = controller;
     const signal = controller.signal;
 
-    fetchStatus(signal);
     fetchMetrics(signal);
     fetchPiaMonitoring(signal);
-    const statusInterval = setInterval(() => fetchStatus(signal), 3000);
     const metricsInterval = setInterval(() => fetchMetrics(signal), 3000);
     const piaMonInterval = setInterval(() => fetchPiaMonitoring(signal), 10000);
     return () => {
       controller.abort();
-      clearInterval(statusInterval);
       clearInterval(metricsInterval);
       clearInterval(piaMonInterval);
     };
-  }, [fetchStatus, fetchMetrics, fetchPiaMonitoring]);
+  }, [fetchMetrics, fetchPiaMonitoring]);
 
   const toggleSetting = useCallback(async (key, currentValue) => {
-    setLoading(true);
+    setActionLoading(true);
     try {
       const token = localStorage.getItem('token');
       // 1. Fetch current full config to avoid overwriting other settings
@@ -246,7 +238,7 @@ export default function Dashboard() {
       });
 
       // 4. Refresh status to update UI
-      await fetchStatus();
+      await refreshStatus();
       if (saveRes.ok) {
         notify({
           level: 'success',
@@ -269,20 +261,15 @@ export default function Dashboard() {
       console.error("Error toggling setting:", err);
       notify({ level: 'error', title: 'Setting update failed', message: err.message, source: 'dashboard', dedupeKey: 'toggle_exc' });
     } finally {
-      setLoading(false);
+      setActionLoading(false);
     }
-  }, [notify, fetchStatus]);
+  }, [notify, refreshStatus]);
 
   const handleRestart = async () => {
     if (lifecycleBusy) return;
-    setLoading(true);
+    setActionLoading(true);
     try {
-      const token = localStorage.getItem('token');
-      const res = await fetch('/api/restart', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      await fetchStatus();
+      const res = await restartEngine();
       if (res.ok) {
         notify({ level: 'success', title: 'Gluetun restarted', message: 'VPN container restart completed.', source: 'dashboard', dedupeKey: 'gluetun_restart' });
       } else {
@@ -293,20 +280,20 @@ export default function Dashboard() {
       console.error(e);
       notify({ level: 'error', title: 'Restart failed', message: e.message, source: 'dashboard', dedupeKey: 'gluetun_restart_exc' });
     } finally {
-      setLoading(false);
+      setActionLoading(false);
     }
   };
 
   const handleStop = async () => {
     if (lifecycleBusy) return;
-    setLoading(true);
+    setActionLoading(true);
     try {
       const token = localStorage.getItem('token');
       const res = await fetch('/api/stop', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       });
-      await fetchStatus();
+      await refreshStatus();
       if (res.ok) {
         notify({ level: 'warning', title: 'Gluetun stopped', message: 'VPN container was stopped.', source: 'dashboard', dedupeKey: 'gluetun_stop' });
       } else {
@@ -317,7 +304,7 @@ export default function Dashboard() {
       console.error(e);
       notify({ level: 'error', title: 'Stop failed', message: e.message, source: 'dashboard', dedupeKey: 'gluetun_stop_exc' });
     } finally {
-      setLoading(false);
+      setActionLoading(false);
     }
   };
 
@@ -363,14 +350,14 @@ export default function Dashboard() {
 
   const handleTestFailover = async () => {
     if (lifecycleBusy) return;
-    setLoading(true);
+    setActionLoading(true);
     try {
       const token = localStorage.getItem('token');
       const res = await fetch('/api/test-failover', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       });
-      await fetchStatus();
+      await refreshStatus();
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         notify({
@@ -388,11 +375,9 @@ export default function Dashboard() {
       console.error(e);
       notify({ level: 'error', title: 'Failover failed', message: e.message, source: 'dashboard', dedupeKey: 'test_failover_exc' });
     } finally {
-      setLoading(false);
+      setActionLoading(false);
     }
   };
-
-  const isConnected = status && status.status === 'running';
 
   const qbitDashboardAllowed = useMemo(() => {
     const gui = status?.gui || {};
@@ -443,7 +428,7 @@ export default function Dashboard() {
       default:
         return null;
     }
-  }, [status, loading, piaMonitoring, isConnected, metrics, netHistory, navigate, toggleSetting]);
+  }, [status, loading, piaMonitoring, isConnected, metrics, netHistory, navigate, toggleSetting, addToast]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '32px' }}>
@@ -528,19 +513,19 @@ export default function Dashboard() {
                   Widgets
                 </button>
                 <div className="dropdown-menu-divider" role="separator" />
-                <button type="button" className="dropdown-item" onClick={() => { setMenuOpen(false); handleRestart(); }} disabled={loading || lifecycleBusy}>
+                <button type="button" className="dropdown-item" onClick={() => { setMenuOpen(false); handleRestart(); }} disabled={actionBusy}>
                   <span className="material-icons-round" style={{ fontSize: '18px' }}>autorenew</span>
                   {lifecycleBusy ? 'Container busy…' : loading ? 'Waiting...' : 'Restart Engine'}
                 </button>
-                <button type="button" className="dropdown-item" onClick={() => { handleConnectivityTest(); }} disabled={loading || vpnTestBusy || lifecycleBusy}>
+                <button type="button" className="dropdown-item" onClick={() => { handleConnectivityTest(); }} disabled={actionBusy || vpnTestBusy}>
                   <span className="material-icons-round" style={{ fontSize: '18px' }}>network_ping</span>
                   {vpnTestBusy ? 'Testing…' : 'Test VPN connectivity'}
                 </button>
-                <button type="button" className="dropdown-item" onClick={() => { setMenuOpen(false); handleTestFailover(); }} disabled={loading || lifecycleBusy}>
+                <button type="button" className="dropdown-item" onClick={() => { setMenuOpen(false); handleTestFailover(); }} disabled={actionBusy}>
                   <span className="material-icons-round" style={{ fontSize: '18px' }}>rotate_right</span>
                   {lifecycleBusy ? 'Container busy…' : loading ? 'Waiting...' : 'Test Auto-Failover'}
                 </button>
-                <button type="button" className="dropdown-item danger" onClick={() => { setMenuOpen(false); handleStop(); }} disabled={loading || lifecycleBusy}>
+                <button type="button" className="dropdown-item danger" onClick={() => { setMenuOpen(false); handleStop(); }} disabled={actionBusy}>
                   <span className="material-icons-round" style={{ fontSize: '18px' }}>power_settings_new</span>
                   {lifecycleBusy ? 'Container busy…' : loading ? 'Waiting...' : 'Kill VPN'}
                 </button>
@@ -549,6 +534,201 @@ export default function Dashboard() {
           </div>
         </div>
       </header>
+
+      {/* Hero Connection Status & Quick Controls */}
+      <section className="dashboard-hero-card" aria-label="VPN Connection Overview">
+        <div className="hero-status-row">
+          <div className="hero-status-main">
+            <div className="hero-status-indicator">
+              <span
+                className={`hero-dot ${isConnected ? 'pulse' : ''}`}
+                style={{
+                  backgroundColor: isConnected ? 'var(--success, #10b981)' : 'var(--danger, #ef4444)',
+                  boxShadow: isConnected
+                    ? '0 0 14px rgba(16, 185, 129, 0.6)'
+                    : '0 0 14px rgba(239, 68, 68, 0.6)',
+                }}
+              />
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h3 style={{ fontSize: '18px', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
+                    {isConnected ? 'VPN Active & Protected' : 'VPN Inactive / Offline'}
+                  </h3>
+                  <span className="hero-badge">{provider}</span>
+                  <span className="hero-badge hero-badge--subtle">{vpnType.toUpperCase()}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '6px', fontSize: '13px', color: 'var(--text-secondary)', flexWrap: 'wrap' }}>
+                  {publicIp ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard
+                            .writeText(publicIp)
+                            .then(() => addToast(`Copied ${publicIp} to clipboard`, 'info', { dedupeKey: 'copied_hero_ip' }))
+                            .catch(() => addToast(`Public IP: ${publicIp}`, 'info', { dedupeKey: 'copied_hero_ip' }));
+                        } else {
+                          addToast(`Public IP: ${publicIp}`, 'info', { dedupeKey: 'copied_hero_ip' });
+                        }
+                      }}
+                      style={{
+                        background: 'rgba(16, 185, 129, 0.12)',
+                        border: '1px solid rgba(16, 185, 129, 0.3)',
+                        borderRadius: '6px',
+                        padding: '2px 8px',
+                        cursor: 'pointer',
+                        color: 'var(--success, #10b981)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontWeight: 600,
+                        fontSize: '12px',
+                      }}
+                      title="Click to copy public IP"
+                    >
+                      <span className="material-icons-round" style={{ fontSize: '14px' }}>my_location</span>
+                      {publicIp}
+                      {locationLabel ? ` · ${locationLabel}` : ''}
+                      <span className="material-icons-round" style={{ fontSize: '13px', marginLeft: '2px' }}>content_copy</span>
+                    </button>
+                  ) : (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      <span className="material-icons-round" style={{ fontSize: '15px' }}>public</span>
+                      {isConnected ? 'Resolving public IP…' : 'Tunnel disconnected'}
+                    </span>
+                  )}
+                  {status?.startedAt && safeUptime(status.startedAt) && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}>
+                      <span className="material-icons-round" style={{ fontSize: '14px' }}>schedule</span>
+                      Connected {safeUptime(status.startedAt)} ago
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="hero-quick-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleConnectivityTest}
+              disabled={actionBusy || vpnTestBusy}
+              style={{ fontSize: '13px', padding: '7px 12px', gap: '6px' }}
+              title="Test VPN ping & routing"
+            >
+              <span className={`material-icons-round ${vpnTestBusy ? 'spin' : ''}`} style={{ fontSize: '16px' }}>
+                {vpnTestBusy ? 'sync' : 'network_ping'}
+              </span>
+              {vpnTestBusy ? 'Probing…' : 'Test VPN'}
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleRestart}
+              disabled={actionBusy}
+              style={{ fontSize: '13px', padding: '7px 12px', gap: '6px' }}
+              title="Restart Gluetun container"
+            >
+              <span className={`material-icons-round ${lifecycleBusy ? 'spin' : ''}`} style={{ fontSize: '16px' }}>
+                autorenew
+              </span>
+              Restart
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleTestFailover}
+              disabled={actionBusy}
+              style={{ fontSize: '13px', padding: '7px 12px', gap: '6px' }}
+              title="Rotate VPN endpoint"
+            >
+              <span className="material-icons-round" style={{ fontSize: '16px' }}>rotate_right</span>
+              Failover
+            </button>
+
+            <button
+              type="button"
+              className={`btn ${layoutEditMode ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => {
+                if (layoutEditMode) {
+                  persistAndLockLayout();
+                  addToast('Layout saved and locked', 'success', { dedupeKey: 'dashboard-layout-locked' });
+                } else {
+                  setLayoutEditMode(true);
+                }
+              }}
+              style={{ fontSize: '13px', padding: '7px 12px', gap: '6px' }}
+              title={layoutEditMode ? 'Lock dashboard layout' : 'Customize widget positions and sizes'}
+            >
+              <span className="material-icons-round" style={{ fontSize: '16px' }}>
+                {layoutEditMode ? 'lock' : 'tune'}
+              </span>
+              {layoutEditMode ? 'Lock Layout' : 'Edit Layout'}
+            </button>
+          </div>
+        </div>
+
+        <div className="hero-telemetry-strip">
+          <div className="hero-telemetry-item">
+            <span className="hero-telemetry-label">Incoming Traffic</span>
+            <div className="hero-telemetry-val" style={{ color: '#10b981' }}>
+              <span className="material-icons-round" style={{ fontSize: '18px' }}>arrow_downward</span>
+              {metrics ? `${formatBytes(metrics.rxSpeed)}/s` : '—'}
+            </div>
+          </div>
+
+          <div className="hero-telemetry-item">
+            <span className="hero-telemetry-label">Outgoing Traffic</span>
+            <div className="hero-telemetry-val" style={{ color: '#3b82f6' }}>
+              <span className="material-icons-round" style={{ fontSize: '18px' }}>arrow_upward</span>
+              {metrics ? `${formatBytes(metrics.txSpeed)}/s` : '—'}
+            </div>
+          </div>
+
+          <div className="hero-telemetry-item">
+            <span className="hero-telemetry-label">Port Forwarding</span>
+            <div className="hero-telemetry-val">
+              <span
+                className="material-icons-round"
+                style={{
+                  fontSize: '18px',
+                  color: (piaMonitoring?.port || piaMonitoring?.lastForwardedPort) ? '#10b981' : 'var(--text-secondary)',
+                }}
+              >
+                {(piaMonitoring?.port || piaMonitoring?.lastForwardedPort) ? 'lock_open' : 'lock'}
+              </span>
+              {piaMonitoring?.portForwarding
+                ? (piaMonitoring.port || piaMonitoring.lastForwardedPort || 'Active')
+                : (['on', 'true', true].includes(status?.gui?.PIA_PORT_FORWARDING) ||
+                   ['on', 'true', true].includes(status?.gui?.VPN_PORT_FORWARDING) ||
+                   ['on', 'true', true].includes(status?.parsedEnv?.PORT_FORWARDING)
+                    ? 'Enabled'
+                    : 'Disabled')}
+            </div>
+          </div>
+
+          <div className="hero-telemetry-item">
+            <span className="hero-telemetry-label">Tunnel Health</span>
+            <div className="hero-telemetry-val">
+              <span
+                className="material-icons-round"
+                style={{
+                  fontSize: '18px',
+                  color: isConnected && !(piaMonitoring?.failCount > 0) ? '#10b981' : 'var(--warning, #f59e0b)',
+                }}
+              >
+                {isConnected && !(piaMonitoring?.failCount > 0) ? 'verified_user' : 'warning'}
+              </span>
+              {isConnected
+                ? (piaMonitoring?.failCount > 0 ? `Issues (${piaMonitoring.failCount}/3)` : 'Operational')
+                : 'Disconnected'}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {visibleOrderedIds
         .filter((id) => id !== 'qbittorrent' || qbitDashboardAllowed)

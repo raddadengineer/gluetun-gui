@@ -8,6 +8,55 @@ where version tags exist.
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-02
+
+### Fixed
+
+- **Gluetun `:latest` (v3.41+/Alpine 3.24/OpenVPN 2.7) Compatibility**: Updated OpenVPN version options and automatic config/container env migration from removed `2.6` to `2.7`; stopped emitting legacy `DOT=on/off` (which disabled Gluetun's built-in `DNS_SERVER`) and removed obsolete `BLOCK_SURVEILLANCE`.
+- **Per-Provider Server Lists (`gluetun-servers`)**: Migrated server and PIA OpenVPN region lookups from the removed `qdm12/gluetun/.../servers.json` URL to per-provider JSON files in `qdm12/gluetun-servers`.
+- **PIA WireGuard Config Generation**: Patched `pia-wg-config` to prefer PIA's public `/api/client/v2/token` endpoint with 15s HTTP timeouts and direct IP dialing with TLS SNI (preventing 30s timeouts on regional metadata servers and mixed-case CN mismatches), and preserved control server/DNS/MTU settings across WireGuard regeneration.
+- **Control Server 401 Detection**: Updated GNU `wget` invocation inside Gluetun to capture `401 Unauthorized` errors cleanly without silencing output, preventing repeated 401 log spam, false port-forwarding failures, and blank `/api/gluetun-control` responses.
+- **Dashboard Widgets**: Updated DNS/Firewall and Proxy/Ports widgets to read current Gluetun env vars (`DNS_SERVER`, `DNS_UPSTREAM_RESOLVER_TYPE`, `DNS_UPSTREAM_PLAIN_ADDRESSES`, `HTTP_CONTROL_SERVER_ADDRESS`) with legacy fallbacks.
+
+## [0.5.2] — 2026-11-01
+
+### Added
+
+- **Proxy Auto-Turn-On on Startup & Rebuild**: Added dedicated toggles (`GUI_AUTO_ENABLE_HTTP_PROXY` and `GUI_AUTO_ENABLE_SHADOWSOCKS`) under Local Proxies settings to automatically enforce HTTP Proxy and Shadowsocks across reboots, rebuilds, and image repulls.
+- **Engine Proxy State Reconciliation**: Startup health checks now inspect running Gluetun engine container flags and automatically re-apply saved proxy configuration if the container is running without expected proxies.
+- **PIA WireGuard Proxy Preservation**: Preserved HTTP Proxy and Shadowsocks parameters across PIA WireGuard configuration regeneration and key rotation.
+
+## [0.5.1] — 2026-10-20
+
+### Added
+
+- **Keyboard Save Shortcut (`⌘S` / `Ctrl+S`)**: instant configuration saving from anywhere within Settings without requiring manual scrolling.
+- **Contextual Settings Category Headers**: compact `.settings-tab-intro` cards providing concise visual summaries and icons for each configuration domain.
+- **Subtab Deep-Linking**: full navigation and state support for all subtabs (`generalSubTab`, `dnsSubTab`, `networkSubTab`, `proxiesSubTab`, `advancedSubTab`, `appSubTab`) via Command Palette and internal links.
+
+### Changed
+
+- **Balanced Settings Navigation Grid**: restructured main settings tabs into a symmetrical 6-column desktop / 2-column mobile grid (`.settings-tabs-grid`), eliminating lopsided flex wrapping.
+- **Segmented Control Subtab Bar**: modernized subtab navigation into cohesive segmented pill bars (`.settings-subtab-bar`) across all configuration sections.
+- **Sidebar & Layout Stability**: resolved flex distribution bug in main layout, enforced 240px desktop expanded / 68px rail collapsed dimensions, and added solid backdrop/opacity styling for mobile off-canvas drawer navigation.
+- **Topbar Notifications Bell & Clipboard Hardening**: converted notifications trigger into a compact icon action button with badge counter and added plain HTTP LAN fallback for public IP copying.
+
+## [0.5.0] — 2026-10-20
+
+### Added
+
+- **Persistent Global Topbar**: sticky telemetry header displaying live connection status, public IP with copy-to-clipboard, quick container restart button, notifications bell, quick theme selector dropdown (all 11 themes), and `⌘K` command palette launcher.
+- **Global Command Palette (`⌘K` / `Ctrl+K`)**: keyboard-first launcher supporting instant page navigation, deep links to settings tabs, quick engine actions (Restart, Probe, Failover), and live theme switching.
+- **Hero Connection Status Center**: glanceable dashboard overview card featuring active connection state, provider & protocol badges, public IP with copy-to-clipboard, live uptime, inline primary action buttons, and a 4-column telemetry strip (Incoming Speed, Outgoing Speed, Port Forwarding, and Tunnel Health).
+- **Settings Omni-Search & Cross-Tab Navigator**: interactive search indexing all 6 settings categories with live matched tab badges, 1-click jump chips, and sub-tab synchronization.
+- **Logs Diagnostic Severity Chips**: real-time error, warning, and total count badges in the log viewer with 1-click filtering to quickly isolate issues.
+- **Gluetun v3.39.1+ Control Server Authentication**: native support for `GLUETUN_CONTROL_SERVER_API_KEY`, `HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE`, Base58 key generation, automatic 401 error detection, and CRLF injection sanitization.
+
+### Changed
+
+- **Dual-Mode Desktop Sidebar**: upgraded desktop sidebar to collapse into a clean 68px icon rail (preserving accessible 1-click navigation without obscuring main content) with persistent state stored in `localStorage`.
+- **Centralized Status Polling**: unified telemetry polling into `VpnStatusContext` with non-overlapping sequential request tracking to eliminate race conditions, duplicate network requests, and stale state overwrites.
+
 ## [0.4.4] — 2026-07-06
 
 ### Added
